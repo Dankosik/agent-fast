@@ -1,0 +1,52 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          check-latest: true
+      - name: Run tests before release
+        run: |
+          go vet ./...
+          go test -race ./...
+      - name: Build release archives
+        run: |
+          mkdir -p dist
+          for target in darwin/arm64 darwin/amd64 linux/arm64 linux/amd64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            stage="dist/agent-fast-${TAG}-${os}-${arch}"
+            mkdir -p "${stage}"
+            CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" \
+              go build -trimpath -ldflags "-s -w -X main.Version=${TAG}" \
+              -o "${stage}/agent-fast" ./cmd/agent-fast
+            cp LICENSE README.md "${stage}/"
+            tar -czf "dist/agent-fast-${TAG}-${os}-${arch}.tar.gz" -C dist "agent-fast-${TAG}-${os}-${arch}"
+            rm -rf "${stage}"
+          done
+          (cd dist && sha256sum agent-fast-*.tar.gz > SHA256SUMS)
+          cat dist/SHA256SUMS
+      - name: Publish GitHub release
+        run: |
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/agent-fast-*.tar.gz dist/SHA256SUMS --clobber
+          else
+            gh release create "${TAG}" dist/agent-fast-*.tar.gz dist/SHA256SUMS \
+              --title "${TAG}" \
+              --generate-notes
+          fi

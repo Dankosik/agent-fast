@@ -3,6 +3,7 @@ package snapshot
 import (
 	"context"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -68,7 +69,14 @@ func IsUnsafeWorkspaceDir(dir string) bool {
 		return true
 	}
 
+	var homes []string
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		homes = append(homes, home)
+	}
+	if u, err := user.Current(); err == nil && u != nil && u.HomeDir != "" {
+		homes = append(homes, u.HomeDir)
+	}
+	for _, home := range homes {
 		homeClean := filepath.Clean(home)
 		if resolved, err := filepath.EvalSymlinks(homeClean); err == nil {
 			homeClean = filepath.Clean(resolved)

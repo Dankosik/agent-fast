@@ -1,5 +1,5 @@
 BINARY  := agent-fast
-VERSION ?= 0.2.0
+VERSION ?= 0.2.1
 PREFIX  ?= $(HOME)/.local/bin
 LDFLAGS := -s -w -X main.Version=$(VERSION)
 

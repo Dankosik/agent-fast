@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -302,6 +303,21 @@ func TestIsUnsafeWorkspaceDir(t *testing.T) {
 	}
 	if IsUnsafeWorkspaceDir(t.TempDir()) {
 		t.Fatal("expected temp project dir to be safe")
+	}
+
+	// Under isolated-$HOME profiles, both the profile $HOME and real OS account home must be unsafe.
+	isolatedHome := t.TempDir()
+	t.Setenv("HOME", isolatedHome)
+	if !IsUnsafeWorkspaceDir(isolatedHome) {
+		t.Fatalf("expected isolated $HOME (%s) to be unsafe", isolatedHome)
+	}
+	if u, err := user.Current(); err == nil && u != nil && u.HomeDir != "" {
+		if !IsUnsafeWorkspaceDir(u.HomeDir) {
+			t.Fatalf("expected OS account home (%s) to remain unsafe when $HOME is overridden", u.HomeDir)
+		}
+	}
+	if IsUnsafeWorkspaceDir(t.TempDir()) {
+		t.Fatal("expected temp project dir to remain safe under isolated $HOME")
 	}
 }
 

@@ -4,6 +4,18 @@ All notable changes to `agent-fast` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.2.1] - 2026-11-28
+
+### Fixed
+
+- **Isolated-`$HOME` profile tool discovery (`EnrichedPATH` & `EnrichedEnviron`)**: probe both `os.UserHomeDir()` (`$HOME`) and the real OS account home (`os/user.Current().HomeDir`) in priority order, plus `$CARGO_HOME/bin`, multi-entry `$GOPATH/bin`, and `<home>/go/bin`, so `apply_edits` inline `verify` and `batch_search` find user toolchains (e.g. `cargo`, `mise` shims, `~/.local/bin`, `go/bin`) when agents run in isolated-`$HOME` profiles (such as Antigravity profiles).
+- **Isolated-`$HOME` Cargo/Rustup fallback**: when `$HOME` differs from the OS account home and lacks its own Cargo/Rustup state, `EnrichedEnviron()` injects fallback `CARGO_HOME` and `RUSTUP_HOME` pointing to the OS account's existing `.cargo` / `.rustup` directories (never overriding explicit non-empty env vars), preventing `rustup` toolchain-lookup failures (`exit=1`) during `apply_edits` verification.
+- **Real OS home directory guard (`IsUnsafeWorkspaceDir`)**: treat `os/user.Current().HomeDir` (resolved via `EvalSymlinks`) as unsafe alongside `$HOME`, preventing accidental recursive scans of the real OS home directory under isolated-`$HOME` profiles.
+
+### Changed
+
+- **Version & docs**: bumped release references, installer examples, and CI dry-run verification to `v0.2.1`.
+
 ## [v0.2.0] - 2026-11-28
 
 ### Added

@@ -46,7 +46,7 @@ If you already use a CLI toolkit like [`agent-ready`](https://github.com/Dankosi
 Downloads the prebuilt static binary for your platform, verifies its **SHA-256** digest against `SHA256SUMS` (fails closed on mismatch), and atomically installs to `~/.local/bin/agent-fast` without `sudo`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Dankosik/agent-fast/v0.2.0/install.sh | AGENT_FAST_VERSION=v0.2.0 bash
+curl -fsSL https://raw.githubusercontent.com/Dankosik/agent-fast/v0.2.1/install.sh | AGENT_FAST_VERSION=v0.2.1 bash
 ```
 
 Optional overrides: `AGENT_FAST_BIN_DIR=/custom/bin` (or `--bin-dir`), `--dry-run`, and `GITHUB_TOKEN` (sent strictly to `api.github.com` when resolving latest).
@@ -54,15 +54,15 @@ Optional overrides: `AGENT_FAST_BIN_DIR=/custom/bin` (or `--bin-dir`), `--dry-ru
 ### 2. Go install (requires Go >= 1.24, zero external modules)
 
 ```bash
-go install github.com/Dankosik/agent-fast/cmd/agent-fast@v0.2.0
+go install github.com/Dankosik/agent-fast/cmd/agent-fast@v0.2.1
 ```
 
 ### 3. Manual GitHub Releases download
 
-Download `agent-fast-v0.2.0-<os>-<arch>.tar.gz` and `SHA256SUMS` from the [`v0.2.0` release](https://github.com/Dankosik/agent-fast/releases/tag/v0.2.0):
+Download `agent-fast-v0.2.1-<os>-<arch>.tar.gz` and `SHA256SUMS` from the [`v0.2.1` release](https://github.com/Dankosik/agent-fast/releases/tag/v0.2.1):
 
 ```bash
-TAG=v0.2.0
+TAG=v0.2.1
 OS=darwin   # or linux
 ARCH=arm64  # or amd64
 ARCHIVE="agent-fast-${TAG}-${OS}-${ARCH}.tar.gz"
@@ -199,9 +199,9 @@ Measured with `hyperfine --warmup 3` on Apple Silicon (`darwin/arm64`) for live 
 
 - **Fail-closed release verification**: `install.sh` verifies archive integrity via `SHA256SUMS` (`sha256sum` on Linux, `shasum -a 256` on macOS), installs atomically without `sudo`, cleans temporary directories on exit, and sends optional `GITHUB_TOKEN` exclusively to `api.github.com`.
 - **Strict read-only `git` in `batch_search`**: runs `git` directly (never `sh -c`) with an explicit allowlist of read-only subcommands (`status`, `diff`, `log`, `show`, `branch`, `rev-parse`, `ls-files`, `ls-tree`, `merge-base`, `worktree list`, `stash list`/`show`, `blame`, `shortlog`, `describe`, `tag`, `remote`), passes `--no-ext-diff` on diff/show/log/stash, and blocks mutating or config-injection flags (`-c`, `worktree add/remove/prune`, `stash push/pop/drop`, `branch -D`, `tag <name>`, etc.).
-- **Stat-first diff compaction & enriched `PATH`**: `batch_search` preserves a per-file `(+A/-D)` diff index before truncating over-budget `git diff`/`show` output inside `≤ 8.8 KB`; `batch_search` and `apply_edits.verify` probe standard user bin dirs (`~/.local/bin`, `~/.cargo/bin`, `~/.local/share/mise/shims`, `/opt/homebrew/bin`, `/usr/local/bin`) once via `sync.Once` without overriding existing `PATH` precedence.
+- **Stat-first diff compaction & enriched `PATH`**: `batch_search` preserves a per-file `(+A/-D)` diff index before truncating over-budget `git diff`/`show` output inside `≤ 8.8 KB`; `batch_search` and `apply_edits.verify` probe `$CARGO_HOME/bin`, `$GOPATH/bin`, and standard user/system bin dirs (`.local/bin`, `.cargo/bin`, `.local/share/mise/shims`, `go/bin` under both `$HOME` and the OS account home, plus `/opt/homebrew/bin`, `/usr/local/bin`) once via `sync.Once` without overriding existing `PATH` precedence, and backfill fallback `CARGO_HOME`/`RUSTUP_HOME` under isolated-`$HOME` profiles when unset.
 - **Safe `apply_edits`**: rejects binary, UTF-16, and invalid UTF-8 files; preserves UTF-8 BOM, CRLF/LF line endings, file permissions, and symlinks; writes atomically via same-directory temp file + rename with full rollback on failure (or per-file commits under `bestEffort: true`); returns closest-line hints on drifted targets.
-- **No silent `$HOME`/`/` scans**: refuses to scan broad system/home directories unless explicitly requested.
+- **No silent `$HOME`/`/` scans**: refuses to scan broad system/home directories (including both `$HOME` and the real OS account home) unless explicitly requested.
 
 ---
 
@@ -212,7 +212,7 @@ Measured with `hyperfine --warmup 3` on Apple Silicon (`darwin/arm64`) for live 
 Re-run the pinned installer for the new release tag (or `go install github.com/Dankosik/agent-fast/cmd/agent-fast@vX.Y.Z`):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Dankosik/agent-fast/v0.2.0/install.sh | AGENT_FAST_VERSION=v0.2.0 bash
+curl -fsSL https://raw.githubusercontent.com/Dankosik/agent-fast/v0.2.1/install.sh | AGENT_FAST_VERSION=v0.2.1 bash
 ```
 
 If you use Google Antigravity, re-run `agent-fast install-plugin --bin ~/.local/bin/agent-fast` to refresh `plugin.json`, `hooks.json`, and `rules/AGENTS.md`.

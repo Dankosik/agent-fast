@@ -21,7 +21,7 @@ import (
 )
 
 // Version is set at build time via -ldflags "-X main.Version=vX.Y.Z".
-var Version = "0.1.0-dev"
+var Version = "0.2.0-dev"
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -60,11 +60,11 @@ func run(args []string) int {
 }
 
 func printUsage() {
-	fmt.Print(`agent-fast — Fast cross-agent SessionStart snapshot + minimal batch MCP for Antigravity
+	fmt.Print(`agent-fast — Fast cross-agent SessionStart/SubagentStart snapshot + minimal batch MCP for Antigravity
 
 Usage:
-  agent-fast snapshot [--agent auto|agy|claude|codex|cursor|plain] [--cwd dir] [--max-bytes 1500]
-      Run as a SessionStart hook (reads stdin JSON non-blockingly, always fails open with {}).
+  agent-fast snapshot [--agent auto|agy|claude|codex|cursor|opencode|qwen|plain] [--cwd dir] [--max-bytes 1500] [--compact]
+      Run as a SessionStart/SubagentStart hook (reads stdin JSON non-blockingly, always fails open).
 
   agent-fast mcp [--tools batch_search,apply_edits] [--schema-compat standard|minimal]
       Start the zero-dependency Stdio MCP server (<=8.8KB inline cap).
@@ -75,8 +75,8 @@ Usage:
   agent-fast edit [--cwd dir] [--dry-run] [--best-effort] [--verify cmd]
       Apply atomic/bestEffort multi-file JSON edits read from stdin.
 
-  agent-fast hook-config [--agent agy|claude|codex|cursor] [--bin path]
-      Print a ready-to-paste SessionStart hook configuration snippet.
+  agent-fast hook-config [--agent agy|claude|codex|cursor|opencode|qwen] [--bin path] [--subagent]
+      Print a ready-to-merge hook JSON snippet (or zero-dep ESM plugin for opencode).
 
   agent-fast install-plugin [--target dir] [--bin path] [--tools batch_search,apply_edits]
       Install the lightweight Antigravity plugin (default: ~/.gemini/config/plugins/agent-fast).
@@ -87,44 +87,57 @@ Usage:
 }
 
 func cmdSnapshot(args []string) int {
+	var stdinReader io.Reader
+	if st, err := os.Stdin.Stat(); err == nil && (st.Mode()&os.ModeCharDevice) == 0 {
+		stdinReader = os.Stdin
+	}
+	return runSnapshot(args, stdinReader, os.Stdout, os.Stderr)
+}
+
+func runSnapshot(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("snapshot", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	agentRaw := fs.String("agent", "auto", "Target agent format: auto|agy|claude|codex|cursor|plain")
+	agentRaw := fs.String("agent", "auto", "Target agent format: auto|agy|claude|codex|cursor|opencode|qwen|plain")
 	cwdFlag := fs.String("cwd", "", "Workspace directory override")
 	maxBytes := fs.Int("max-bytes", budget.DefaultSnapshotMaxBytes, "Maximum UTF-8 bytes")
+	compactFlag := fs.Bool("compact", false, "Emit compact subagent snapshot (default 500 B, 1-level tree)")
 	if err := fs.Parse(args); err != nil {
 		// Fail open for hook safety unless explicitly asking for help.
 		if errors.Is(err, flag.ErrHelp) {
-			fmt.Fprintln(os.Stderr, "Usage: agent-fast snapshot [--agent auto|agy|claude|codex|cursor|plain] [--cwd dir] [--max-bytes 1500]")
+			fmt.Fprintln(stderr, "Usage: agent-fast snapshot [--agent auto|agy|claude|codex|cursor|opencode|qwen|plain] [--cwd dir] [--max-bytes 1500] [--compact]")
 			return 0
 		}
-		fmt.Print("{}\n")
+		fmt.Fprint(stdout, "{}\n")
 		return 0
 	}
 
 	agentFmt, ok := snapshot.ParseAgentFormat(*agentRaw)
 	if !ok {
-		fmt.Print("{}\n")
+		fmt.Fprint(stdout, "{}\n")
 		return 0
 	}
 
+	maxBytesSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "max-bytes" {
+			maxBytesSet = true
+		}
+	})
+
 	opts := snapshot.DefaultOptions()
-	if *maxBytes > 0 {
+	opts.Agent = agentFmt
+	opts.Compact = *compactFlag
+	if maxBytesSet && *maxBytes > 0 {
 		opts.MaxBytes = *maxBytes
 	}
 
-	var stdinReader io.Reader
-	if st, err := os.Stdin.Stat(); err == nil && (st.Mode()&os.ModeCharDevice) == 0 {
-		stdinReader = os.Stdin
-	}
-
 	fallbackCwd := strings.TrimSpace(*cwdFlag)
-	if fallbackCwd == "" && stdinReader == nil {
+	if fallbackCwd == "" && stdin == nil {
 		fallbackCwd, _ = os.Getwd()
 	}
 
-	out := snapshot.RunHook(context.Background(), stdinReader, agentFmt, fallbackCwd, opts)
-	fmt.Print(out)
+	out := snapshot.RunHook(context.Background(), stdin, agentFmt, fallbackCwd, opts)
+	fmt.Fprint(stdout, out)
 	return 0
 }
 
@@ -311,9 +324,15 @@ func resolveBinaryPath(override string) string {
 }
 
 func cmdHookConfig(args []string) int {
+	return runHookConfig(args, os.Stdout, os.Stderr)
+}
+
+func runHookConfig(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("hook-config", flag.ContinueOnError)
-	agentRaw := fs.String("agent", "claude", "Target agent: agy|claude|codex|cursor")
+	fs.SetOutput(stderr)
+	agentRaw := fs.String("agent", "claude", "Target agent: agy|claude|codex|cursor|opencode|qwen")
 	binFlag := fs.String("bin", "", "Path to agent-fast binary (default: current executable)")
+	subagentOnly := fs.Bool("subagent", false, "Emit SubagentStart/subagentStart compact hook only (claude, cursor, qwen)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -323,16 +342,36 @@ func cmdHookConfig(args []string) int {
 
 	agentFmt, ok := snapshot.ParseAgentFormat(*agentRaw)
 	if !ok || agentFmt == snapshot.AgentAuto || agentFmt == snapshot.AgentPlain {
-		fmt.Fprintf(os.Stderr, "Error: --agent must be one of: agy, claude, codex, cursor\n")
+		fmt.Fprintf(stderr, "Error: --agent must be one of: agy, claude, codex, cursor, opencode, qwen\n")
 		return 2
 	}
 	binPath := resolveBinaryPath(*binFlag)
+
+	if *subagentOnly {
+		switch agentFmt {
+		case snapshot.AgentCodex:
+			fmt.Fprintf(stderr, "Error: --subagent is intentionally unsupported for codex (Codex subagents share the parent's SessionStart prefix cache; use SessionStart only)\n")
+			return 2
+		case snapshot.AgentAgy:
+			fmt.Fprintf(stderr, "Error: --subagent is not used for agy (Antigravity uses SessionStart)\n")
+			return 2
+		case snapshot.AgentOpenCode:
+			fmt.Fprintf(stderr, "Error: --subagent is not used for opencode (the OpenCode plugin caches snapshots per session/directory automatically)\n")
+			return 2
+		}
+	}
+
+	if agentFmt == snapshot.AgentOpenCode {
+		fmt.Fprint(stdout, renderOpenCodePlugin(binPath))
+		return 0
+	}
 
 	var snippet any
 	switch agentFmt {
 	case snapshot.AgentAgy:
 		snippet = map[string]any{
 			"agent-fast-snapshot": map[string]any{
+				"enabled": true,
 				"SessionStart": []map[string]any{
 					{
 						"type":    "command",
@@ -343,23 +382,40 @@ func cmdHookConfig(args []string) int {
 			},
 		}
 	case snapshot.AgentClaude:
-		snippet = map[string]any{
-			"hooks": map[string]any{
-				"SessionStart": []map[string]any{
-					{
-						"matcher": "",
-						"hooks": []map[string]any{
-							{
-								"type":    "command",
-								"command": fmt.Sprintf("%q snapshot --agent claude", binPath),
-								"timeout": 3,
-							},
+		hooksMap := map[string]any{
+			"SubagentStart": []map[string]any{
+				{
+					"matcher": "",
+					"hooks": []map[string]any{
+						{
+							"type":    "command",
+							"command": fmt.Sprintf("%q snapshot --agent claude --compact", binPath),
+							"timeout": 3,
 						},
 					},
 				},
 			},
 		}
+		if !*subagentOnly {
+			hooksMap["SessionStart"] = []map[string]any{
+				{
+					"matcher": "",
+					"hooks": []map[string]any{
+						{
+							"type":    "command",
+							"command": fmt.Sprintf("%q snapshot --agent claude", binPath),
+							"timeout": 3,
+						},
+					},
+				},
+			}
+		}
+		snippet = map[string]any{
+			"hooks": hooksMap,
+		}
 	case snapshot.AgentCodex:
+		// Intentionally SessionStart ONLY (no --compact SubagentStart) to preserve
+		// Codex's parent->subagent prompt-cache prefix sharing.
 		snippet = map[string]any{
 			"hooks": map[string]any{
 				"SessionStart": []map[string]any{
@@ -376,21 +432,167 @@ func cmdHookConfig(args []string) int {
 			},
 		}
 	case snapshot.AgentCursor:
+		hooksMap := map[string]any{
+			"subagentStart": []map[string]any{
+				{
+					"command": fmt.Sprintf("%q snapshot --agent cursor --compact", binPath),
+				},
+			},
+		}
+		if !*subagentOnly {
+			hooksMap["sessionStart"] = []map[string]any{
+				{
+					"command": fmt.Sprintf("%q snapshot --agent cursor", binPath),
+				},
+			}
+		}
 		snippet = map[string]any{
 			"version": 1,
-			"hooks": map[string]any{
-				"sessionStart": []map[string]any{
-					{
-						"command": fmt.Sprintf("%q snapshot --agent cursor", binPath),
+			"hooks":   hooksMap,
+		}
+	case snapshot.AgentQwen:
+		// Qwen Code v0.21.2+ ~/.qwen/settings.json hook schema uses timeout in milliseconds.
+		hooksMap := map[string]any{
+			"SubagentStart": []map[string]any{
+				{
+					"matcher": "",
+					"hooks": []map[string]any{
+						{
+							"type":    "command",
+							"command": fmt.Sprintf("%q snapshot --agent qwen --compact", binPath),
+							"timeout": 5000,
+						},
 					},
 				},
 			},
 		}
+		if !*subagentOnly {
+			hooksMap["SessionStart"] = []map[string]any{
+				{
+					"matcher": "",
+					"hooks": []map[string]any{
+						{
+							"type":    "command",
+							"command": fmt.Sprintf("%q snapshot --agent qwen", binPath),
+							"timeout": 5000,
+						},
+					},
+				},
+			}
+		}
+		snippet = map[string]any{
+			"hooks": hooksMap,
+		}
 	}
 
 	out, _ := json.MarshalIndent(snippet, "", "  ")
-	fmt.Println(string(out))
+	fmt.Fprintln(stdout, string(out))
 	return 0
+}
+
+func renderOpenCodePlugin(binPath string) string {
+	binLiteral, _ := json.Marshal(binPath)
+	return fmt.Sprintf(`// agent-fast-snapshot.mjs — Drop into ~/.config/opencode/plugins/
+// Zero-dependency OpenCode v1/v2 plugin that injects an agent-fast workspace
+// snapshot once per session/directory (cached for prompt-cache stability) and
+// fails open on any error or timeout.
+import { execFileSync } from "node:child_process";
+
+const BIN = %s;
+const TIMEOUT_MS = 1000;
+const MAX_CACHE_ENTRIES = 64;
+
+const snapshotCache = new Map();
+
+function getSnapshot(sessionID, dir) {
+  const cwd = typeof dir === "string" ? dir.trim() : "";
+  if (!cwd) return "";
+  const key = `+"`${sessionID || \"default\"}\\0${cwd}`"+`;
+  if (snapshotCache.has(key)) return snapshotCache.get(key);
+
+  let text = "";
+  try {
+    text = String(
+      execFileSync(BIN, ["snapshot", "--agent", "opencode", "--cwd", cwd], {
+        encoding: "utf8",
+        timeout: TIMEOUT_MS,
+        stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true,
+      }) ?? ""
+    ).trim();
+  } catch {
+    text = "";
+  }
+
+  if (snapshotCache.size >= MAX_CACHE_ENTRIES) {
+    const oldest = snapshotCache.keys().next().value;
+    if (oldest !== undefined) snapshotCache.delete(oldest);
+  }
+  snapshotCache.set(key, text);
+  return text;
+}
+
+function appendSystemText(system, text) {
+  if (!Array.isArray(system) || !text) return;
+  if (system.length > 0 && typeof system[0] === "object" && system[0] !== null) {
+    system.push({ type: "text", text });
+    return;
+  }
+  system.push(text);
+}
+
+const AgentFastSnapshotPlugin = {
+  id: "agent-fast-snapshot",
+
+  // OpenCode v2 entrypoint (dual-shape compatible with OpenCode v2.2.7+).
+  async setup(ctx) {
+    if (!ctx?.session?.hook) return;
+    await ctx.session.hook("context", async (event, output) => {
+      const targetSystem = Array.isArray(output?.system)
+        ? output.system
+        : event?.system;
+      if (!Array.isArray(targetSystem)) return;
+      let dir = "";
+      try {
+        if (event?.sessionID && ctx.session?.get) {
+          const info = await ctx.session.get({ sessionID: event.sessionID });
+          const s = info?.data ?? info;
+          dir = s?.directory || s?.worktree || s?.location?.directory || "";
+        }
+      } catch {
+        dir = "";
+      }
+      if (!dir) {
+        dir =
+          (typeof ctx.location === "string"
+            ? ctx.location
+            : ctx.location?.directory) ||
+          ctx.directory ||
+          ctx.worktree ||
+          process.cwd();
+      }
+      const snap = getSnapshot(event?.sessionID, dir);
+      appendSystemText(targetSystem, snap);
+    });
+  },
+
+  // OpenCode v1 entrypoint (dual-shape compatibility).
+  async server(input) {
+    const baseDir = input?.directory || input?.worktree || process.cwd();
+    return {
+      "experimental.chat.system.transform": async (hookInput, output) => {
+        if (!output || !Array.isArray(output.system)) return;
+        const snap = getSnapshot(hookInput?.sessionID, baseDir);
+        if (!snap) return;
+        output.system.push(snap);
+      },
+    };
+  },
+};
+
+export default AgentFastSnapshotPlugin;
+export { AgentFastSnapshotPlugin };
+`, string(binLiteral))
 }
 
 func cmdInstallPlugin(args []string) int {
@@ -483,6 +685,7 @@ func writePluginBundle(targetDir, binPath string, tools []string) error {
 
 	hooksJSON := map[string]any{
 		"agent-fast-snapshot": map[string]any{
+			"enabled": true,
 			"SessionStart": []map[string]any{
 				{
 					"type":    "command",
@@ -522,26 +725,32 @@ func renderPluginRules(tools []string) string {
 
 	var b strings.Builder
 	b.WriteString("# agent-fast Tool Routing (Antigravity + agent-ready)\n\n")
-	b.WriteString("Use `agent-fast_fast` MCP tools to batch high-frequency operations in Antigravity (<=8.8 KB inline cap), while keeping `codegraph`, `rtk`, `ast-grep`, and built-in `read_file` for what they do best:\n\n")
+	b.WriteString("Use `agent-fast_fast` MCP tools to eliminate serial edit/search latency and >10 KB shell disk spills (all responses stay <=8.8 KB inline), while keeping `codegraph`, `rtk`, `ast-grep`, and built-in `read_file` for what they do best:\n\n")
 	b.WriteString("| Task | Preferred Tool |\n| :--- | :--- |\n")
-	b.WriteString("| Structural code questions when `.codegraph/` exists | `codegraph_explore` (from agent-ready) |\n")
-	b.WriteString("| Read files or known line ranges | Built-in `read_file` (parallel, ~7 ms, 46 KB inline) |\n")
+	b.WriteString("| Structural code questions when snapshot shows `codegraph: ready` | `codegraph_explore` or `codegraph explore` (from `agent-ready`) |\n")
+	b.WriteString("| Read files or known line ranges | Built-in `read_file` (O(1) parallel, ~7 ms, 46 KB inline) |\n")
 	if has["batch_search"] {
-		b.WriteString("| Run >=2 text/regex/glob/fuzzy/read-only `git` queries | `batch_search` (1 call for up to 20 concurrent queries) |\n")
+		b.WriteString("| >=2 searches (`rg`/glob/fuzzy/read-only `git`), OR any `rg` / `git diff` / `git show` risking >10 KB spill | `batch_search` (up to 20 concurrent queries, <=8.8 KB inline, stat-first `git diff`/`show` compaction) |\n")
 	}
 	if has["apply_edits"] {
-		b.WriteString("| Edit >=2 hunks/files in one turn, or edit + inline verify | `apply_edits` (`bestEffort: true` for >=3 files; optional `verify`) |\n")
+		b.WriteString("| >=2 `edit_file` calls, >=2 `write_file` calls, multi-hunk edits, OR `edit + verify` | `apply_edits` (avoids 2.0-2.7s/call serial tax + verify turn; `bestEffort: true` for >=3 files) |\n")
 	}
-	b.WriteString("| Single shell checks, AST rewrites, JSON/YAML, security checks | Built-in `run_command` via `rtk` (`ast-grep`, `jq`, `yq`, `gopls`, etc.) |\n\n")
+	b.WriteString("| Single shell commands, AST rewrites, JSON/YAML, security checks | Built-in `run_command` via `rtk` (`ast-grep`, `jq`, `yq`, `gopls`, etc.) |\n\n")
 	b.WriteString("## Guidelines\n\n")
-	b.WriteString("1. **Use the `SessionStart` snapshot first**: Check the injected `[Workspace Snapshot]` (branch, dirty files, recent commits, layout, scripts, `.codegraph/` status) before running `ls` or `git status`.\n")
-	b.WriteString("2. **Pass explicit `cwd` and `toolSummary`**: Always pass absolute `cwd` (especially on Desktop 2.0) and include the host-required `toolSummary` on eager `mcp_agent-fast_fast_*` calls.\n")
+
+	step := 1
+	fmt.Fprintf(&b, "%d. **Read the `SessionStart` snapshot first**: Check the injected `[Workspace Snapshot]` (branch `@sha`, base diffstat, worktrees, `codegraph` state, toolchains, `docs:`, `tree:`, multi-root `also:`) before running `ls`, `git status`, `wt list`, or `codegraph status`.\n", step)
+	step++
+	fmt.Fprintf(&b, "%d. **Pass explicit `cwd` and `toolSummary`**: Always pass absolute `cwd` (especially on Desktop 2.0) and include the host-required `toolSummary` on eager `mcp_agent-fast_fast_*` calls.\n", step)
+	step++
 	if has["batch_search"] {
-		b.WriteString("3. **Pack searches into ONE `batch_search` call**: Combine multiple patterns/repos via per-query `path`; start broad scans with `outputMode: \"files_with_matches\"` or `\"count\"`.\n")
+		fmt.Fprintf(&b, "%d. **Use `batch_search` for >=2 searches or spill-prone `rg`/`git diff`/`git show`**: Pack multiple patterns/repos via per-query `path` into ONE call (<=8.8 KB inline, stat-first diff compaction); start broad scans with `outputMode: \"files_with_matches\"` or `\"count\"`; read-only `git` includes `worktree list`, `stash list`/`show`, `ls-tree`, and `merge-base`.\n", step)
+		step++
 	}
 	if has["apply_edits"] {
-		b.WriteString("4. **Combine multi-file edits + fast verify in `apply_edits`**: Use `create` XOR `hunks`; pass `bestEffort: true` for >=3 files; keep `verify` fast (<45s, e.g., targeted `go test` / `tsc --noEmit`).\n")
+		fmt.Fprintf(&b, "%d. **Use `apply_edits` for >=2 `edit_file`/`write_file` calls or `edit + verify`**: Combine multi-file/multi-hunk edits + a fast inline `verify` (<45s, e.g. targeted `go test` / `tsc --noEmit` / `cargo check`) into ONE call (`create` XOR `hunks`; `bestEffort: true` for >=3 files; `verify` inherits enriched user `PATH`).\n", step)
+		step++
 	}
-	b.WriteString("5. **Keep context lean**: Delegate broad noisy exploration and image/screenshot inspection to subagents so the main conversation stays compact and cache-warm.\n")
+	fmt.Fprintf(&b, "%d. **Delegate cleanly to subagents**: Pass resolved repo root, git branch, base SHA, worktree path, target files, and already-gathered findings in subagent/swarm briefs so workers do not repeat cold-start orientation or duplicate reads.\n", step)
 	return b.String()
 }

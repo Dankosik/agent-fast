@@ -751,6 +751,7 @@ func runVerify(ctx context.Context, spec *VerifySpec, baseCwd string, maxBytes i
 	start := time.Now()
 	cmd := exec.CommandContext(vCtx, "sh", "-c", spec.Command)
 	cmd.Dir = runDir
+	cmd.Env = budget.EnrichedEnviron()
 	var combined bytes.Buffer
 	cmd.Stdout = &combined
 	cmd.Stderr = &combined

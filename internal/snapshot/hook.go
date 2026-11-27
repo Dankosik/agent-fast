@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"path/filepath"
 	"strings"
 	"time"
 )
 
-// AgentFormat selects the SessionStart stdout JSON contract.
+// AgentFormat selects the SessionStart stdout output contract and any host-specific
+// snapshot delta formatting.
 type AgentFormat string
 
 const (
@@ -18,7 +20,12 @@ const (
 	AgentClaude AgentFormat = "claude"
 	AgentCodex  AgentFormat = "codex"
 	AgentCursor AgentFormat = "cursor"
-	AgentPlain  AgentFormat = "plain"
+	// AgentOpenCode emits plain text on stdout so a minimal OpenCode JS plugin shim
+	// can capture and inject the snapshot directly without extra JSON parsing.
+	AgentOpenCode AgentFormat = "opencode"
+	// AgentQwen emits Qwen Code's hookSpecificOutput SessionStart JSON schema.
+	AgentQwen  AgentFormat = "qwen"
+	AgentPlain AgentFormat = "plain"
 )
 
 // ParseAgentFormat validates and normalizes a --agent flag value.
@@ -34,6 +41,10 @@ func ParseAgentFormat(raw string) (AgentFormat, bool) {
 		return AgentCodex, true
 	case "cursor":
 		return AgentCursor, true
+	case "opencode", "open-code":
+		return AgentOpenCode, true
+	case "qwen", "qwen-code":
+		return AgentQwen, true
 	case "plain", "text":
 		return AgentPlain, true
 	default:
@@ -41,7 +52,8 @@ func ParseAgentFormat(raw string) (AgentFormat, bool) {
 	}
 }
 
-// HookPayload captures common fields across Antigravity, Claude Code, Codex, and Cursor.
+// HookPayload captures common fields across Antigravity, Claude Code, Codex,
+// Cursor, and Qwen Code SessionStart/SubagentStart hook payloads.
 type HookPayload struct {
 	Cwd                   string   `json:"cwd"`
 	WorkspacePaths        []string `json:"workspacePaths"`
@@ -56,23 +68,61 @@ type HookPayload struct {
 	ArtifactDirectoryPath string   `json:"artifactDirectoryPath"`
 }
 
-// WorkspaceDir returns the first non-empty workspace directory from the hook payload.
-func (p *HookPayload) WorkspaceDir() string {
-	if s := strings.TrimSpace(p.Cwd); s != "" {
-		return s
+// WorkspaceDirs returns all unique non-empty workspace directories from the hook
+// payload, preserving order with cwd first if present.
+func (p *HookPayload) WorkspaceDirs() []string {
+	if p == nil {
+		return nil
 	}
+	var dirs []string
+	seen := make(map[string]struct{})
+	add := func(raw string) {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			return
+		}
+		key := canonicalPath(s)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		dirs = append(dirs, s)
+	}
+
+	add(p.Cwd)
 	for _, list := range [][]string{p.WorkspacePaths, p.WorkspacePathsSnake, p.WorkspaceRoots, p.WorkspaceRootsSnake} {
 		for _, item := range list {
-			if s := strings.TrimSpace(item); s != "" {
-				return s
-			}
+			add(item)
 		}
 	}
-	return ""
+	return dirs
+}
+
+// WorkspaceDir returns the first non-empty workspace directory from the hook payload.
+func (p *HookPayload) WorkspaceDir() string {
+	dirs := p.WorkspaceDirs()
+	if len(dirs) == 0 {
+		return ""
+	}
+	return dirs[0]
+}
+
+// EventName returns the hook event name declared in the payload, if any.
+func (p *HookPayload) EventName() string {
+	if p == nil {
+		return ""
+	}
+	if s := strings.TrimSpace(p.HookEventNameSnake); s != "" {
+		return s
+	}
+	return strings.TrimSpace(p.HookEventName)
 }
 
 // DetectAgent infers the calling host from payload field naming conventions.
 func (p *HookPayload) DetectAgent() AgentFormat {
+	if p == nil {
+		return AgentAgy
+	}
 	if p.CursorVersion != "" || len(p.WorkspaceRootsSnake) > 0 {
 		return AgentCursor
 	}
@@ -129,11 +179,20 @@ func ReadPayloadNonBlocking(r io.Reader, timeout time.Duration) (*HookPayload, b
 	}
 }
 
-// FormatHookOutput wraps snapshot text in the exact SessionStart JSON schema
-// expected by the target coding agent. Returns "{}\n" when text is empty.
+// FormatHookOutput wraps snapshot text in the exact SessionStart schema expected
+// by the target coding agent. Returns "{}\n" when text is empty (or "" for
+// AgentPlain and AgentOpenCode).
 func FormatHookOutput(agent AgentFormat, text string) string {
+	return FormatHookOutputForEvent(agent, "SessionStart", text)
+}
+
+// FormatHookOutputForEvent wraps snapshot text for the given hook event name
+// (defaulting to "SessionStart" when eventName is empty). For hosts using
+// hookSpecificOutput (Claude Code, Codex CLI, Qwen Code), eventName is echoed
+// in hookSpecificOutput.hookEventName so SubagentStart hooks validate cleanly.
+func FormatHookOutputForEvent(agent AgentFormat, eventName string, text string) string {
 	text = strings.TrimSpace(text)
-	if agent == AgentPlain {
+	if agent == AgentPlain || agent == AgentOpenCode {
 		if text == "" {
 			return ""
 		}
@@ -143,12 +202,17 @@ func FormatHookOutput(agent AgentFormat, text string) string {
 		return "{}\n"
 	}
 
+	ev := strings.TrimSpace(eventName)
+	if ev == "" {
+		ev = "SessionStart"
+	}
+
 	var payload any
 	switch agent {
-	case AgentClaude, AgentCodex:
+	case AgentClaude, AgentCodex, AgentQwen:
 		payload = map[string]any{
 			"hookSpecificOutput": map[string]any{
-				"hookEventName":     "SessionStart",
+				"hookEventName":     ev,
 				"additionalContext": text,
 			},
 		}
@@ -175,24 +239,45 @@ func FormatHookOutput(agent AgentFormat, text string) string {
 	return string(raw) + "\n"
 }
 
-// RunHook executes the complete fail-open SessionStart flow.
+// RunHook executes the complete fail-open SessionStart/SubagentStart flow.
 func RunHook(ctx context.Context, stdin io.Reader, agent AgentFormat, fallbackCwd string, opts Options) string {
 	payload, hasPayload := ReadPayloadNonBlocking(stdin, 250*time.Millisecond)
-	workspaceDir := strings.TrimSpace(fallbackCwd)
+	var roots []string
+	eventName := "SessionStart"
 	if hasPayload && payload != nil {
-		if d := payload.WorkspaceDir(); d != "" {
-			workspaceDir = d
+		roots = payload.WorkspaceDirs()
+		if ev := payload.EventName(); ev != "" {
+			eventName = ev
 		}
-		if agent == AgentAuto {
+		if agent == AgentAuto || agent == "" {
 			agent = payload.DetectAgent()
 		}
 	}
-	if agent == AgentAuto {
+	if len(roots) == 0 {
+		if fb := strings.TrimSpace(fallbackCwd); fb != "" {
+			roots = []string{fb}
+		}
+	}
+	if agent == AgentAuto || agent == "" {
 		agent = AgentAgy
 	}
-	if workspaceDir == "" {
-		return FormatHookOutput(agent, "")
+	if opts.Agent == "" || opts.Agent == AgentAuto {
+		opts.Agent = agent
 	}
-	text := Build(ctx, workspaceDir, opts)
-	return FormatHookOutput(agent, text)
+	if len(roots) == 0 {
+		return FormatHookOutputForEvent(agent, eventName, "")
+	}
+	text := BuildMulti(ctx, roots, opts)
+	return FormatHookOutputForEvent(agent, eventName, text)
+}
+
+func canonicalPath(p string) string {
+	clean := filepath.Clean(p)
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = filepath.Clean(abs)
+	}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		clean = filepath.Clean(resolved)
+	}
+	return clean
 }

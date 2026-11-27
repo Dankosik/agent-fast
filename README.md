@@ -1,7 +1,7 @@
 <h1 align="center">agent-fast</h1>
 
 <p align="center">
-  <strong>Zero-dependency Go binary for fast cross-agent <code>SessionStart</code> snapshots and minimal batched MCP tools.</strong>
+  <strong>Zero-dependency Go binary for fast cross-agent <code>SessionStart</code> / <code>SubagentStart</code> snapshots and minimal batched MCP tools.</strong>
 </p>
 
 <p align="center">
@@ -17,10 +17,15 @@
 
 If you already use a CLI toolkit like [`agent-ready`](https://github.com/Dankosik/agent-ready) (`rtk` for output compression, `codegraph` / `ast-grep` / `gopls` for code intelligence), most all-in-one MCP accelerators overlap with tools you already have — or fight native tools in Claude Code and Codex CLI.
 
-`agent-fast` focuses strictly on the **two remaining latency bottlenecks** in one tiny (~3.4 MB) static Go binary with **zero external dependencies**:
+`agent-fast` focuses strictly on the **two remaining latency bottlenecks** in one tiny static Go binary with **zero external dependencies**:
 
-1. **Cross-agent `SessionStart` workspace snapshot (`agent-fast snapshot`)** — runs once at session start (~35 ms mean, `≤ 1.5 KB` UTF-8) and injects a cache-friendly repository snapshot (git branch, dirty status, last 3 commits, 2-level tree, detected manifests/scripts, and `.codegraph/` index presence) into **Claude Code, Codex CLI, Google Antigravity, and Cursor**. Eliminates 1–3 cold-start exploration turns without touching any tools.
-2. **Minimal 2-tool Stdio MCP server for Antigravity (`agent-fast mcp`)** — exposes only **`batch_search`** (up to 20 concurrent `text`/`regex`/`glob`/`fuzzy`/read-only `git` queries) and **`apply_edits`** (atomic or `bestEffort` multi-file/multi-hunk edits + inline `verify`). Both schemas stay under `1,280 B` (`eager: true`) and all responses stay `≤ 8.8 KB` UTF-8 (zero disk spills), amortizing Antigravity's per-call serial remote safety checks while leaving single commands to `rtk` and structural queries to `codegraph`.
+1. **Cross-agent `SessionStart` & `SubagentStart` workspace snapshot (`agent-fast snapshot`)** — runs once at startup (~35 ms mean, `≤ 1.5 KB` UTF-8 full or `≤ 500 B` `--compact`) across **Claude Code, Codex CLI, Google Antigravity, Cursor, OpenCode, and Qwen Code**. Eliminates 1–3 cold-start orientation turns with 100% prompt-cache determinism (zero `time.Now()` / volatile relative ages):
+   - **Strict per-section budgets**: caps `header+git` (`≤ 520 B`, or `≤ 320 B` on Claude) and `meta+docs` (`≤ 380 B`) so the 2-level `tree:` (with root files packed onto one line) is guaranteed to survive inside `≤ 1.5 KB`.
+   - **Zero-spawn `.git` inspection + feature-branch diffstat**: parses `.git` (dir or linked worktree), `commondir`, worktree list (`wt:`), `subpath:`, HEAD `@sha`, and base ref (`origin/HEAD` / `packed-refs`) in pure Go (0 extra spawns on default branches); runs `rev-list` + `diff --shortstat` in parallel only on feature branches (`vs origin/main: +A/-B commits, K files (+X/-Y)`).
+   - **Explicit `codegraph` tri-state (0 spawns)**: compares `.codegraph/` / `.codegraph-wsl/` DB mtime against HEAD's commit timestamp (`ready`, `stale`, `none in worktree (main repo indexed)`, or `none`).
+   - **Toolchain & `docs:` discovery + multi-root summaries**: falls back to `gitRoot` for manifests (`Cargo.toml` workspace members, `pnpm`/`bun`/`yarn`/`npm` workspaces, `go.work`, `mise.toml`, `justfile`, `Taskfile.yml`, `Makefile`, `.github/workflows/` count), emits a 1-line `docs:` summary, and appends compact `also:` lines for multi-root workspaces.
+   - **Host-aware delta & compact subagent modes**: `--agent claude` omits dirty-file/commit echoes and preloaded `CLAUDE.md`/`AGENTS.md` already present in Claude's native `gitStatus`; `--compact` (`≤ 500 B`, 1-level tree) targets independent subagent hooks on Claude Code, Cursor, and Qwen Code (and is intentionally omitted on Codex CLI to preserve parent→subagent prefix-cache sharing).
+2. **Minimal 2-tool Stdio MCP server for Antigravity (`agent-fast mcp`)** — exposes only **`batch_search`** (up to 20 concurrent `text`/`regex`/`glob`/`fuzzy`/read-only `git` queries with **stat-first `git diff`/`show` compaction** so large diffs always keep a per-file `(+A/-D)` index under the `≤ 8.8 KB` inline cap) and **`apply_edits`** (atomic or `bestEffort` multi-file/multi-hunk edits + inline `verify` running with an **enriched user `PATH`**). Both schemas stay under `1,280 B` (`eager: true`, 0 B schema growth in v0.2), amortizing Antigravity's per-call serial checks while leaving single commands to `rtk` and structural queries to `codegraph`.
 
 ### What stays native (by design)
 
@@ -28,7 +33,7 @@ If you already use a CLI toolkit like [`agent-ready`](https://github.com/Dankosi
 | :--- | :--- | :--- |
 | Compressing shell / build / test logs | [`rtk`](https://github.com/rtk-ai/rtk) | Transparent across single commands and all agents; no MCP schema overhead |
 | Symbol / call-graph / AST navigation | [`codegraph`](https://github.com/colbymchenry/codegraph), `ast-grep`, LSP (`gopls`, Claude Code LSP) | Real AST/LSP semantics instead of regex outlines |
-| Fast ranged file reads | Native `read_file` / `Read` | Already locally allowlisted and fast |
+| Fast ranged file reads | Native `read_file` / `Read` | Already O(1) parallel / locally allowlisted |
 | Multi-file edits in Claude Code / Codex | Native `Edit` / `apply_patch` | Preserves native diffs, staleness checks, and model post-training |
 
 ---
@@ -54,21 +59,34 @@ make install   # installs ~/.local/bin/agent-fast
 
 ## Setup per Agent
 
-### Claude Code / Codex CLI / Cursor (`SessionStart` snapshot only — no MCP needed)
+### Claude Code / Codex CLI / Cursor / Qwen Code (snapshot hooks — no MCP needed)
 
-Generate the exact `SessionStart` hook JSON for your agent:
+Generate ready-to-merge hook JSON for your agent:
 
 ```bash
-agent-fast hook-config --agent claude   # merge into ~/.claude/settings.json
-agent-fast hook-config --agent codex    # merge into ~/.codex/hooks.json
-agent-fast hook-config --agent cursor   # merge into ~/.cursor/hooks.json
+agent-fast hook-config --agent claude   # SessionStart + compact SubagentStart → merge into ~/.claude/settings.json
+agent-fast hook-config --agent codex    # SessionStart only (preserves subagent prefix cache) → merge into ~/.codex/hooks.json
+agent-fast hook-config --agent cursor   # sessionStart + compact subagentStart → merge into ~/.cursor/hooks.json
+agent-fast hook-config --agent qwen     # SessionStart + compact SubagentStart (ms timeouts) → merge into ~/.qwen/settings.json
 ```
 
-`snapshot` always fails open (`{}` with exit code `0`) on timeouts, unreadable directories, `$HOME` / `/`, or malformed stdin — and returns immediately on complete JSON stdin even if a host keeps stdin open without EOF.
+Pass `--subagent` (with `claude`, `cursor`, or `qwen`) if you only need the compact `SubagentStart`/`subagentStart` snippet.
+
+`snapshot` always fails open (`{}` with exit code `0`, or empty stdout for `opencode`/`plain`) on timeouts, unreadable directories, `$HOME` / `/`, or malformed stdin — and returns immediately on complete JSON stdin even if a host keeps stdin open without EOF.
+
+### OpenCode (zero-dependency ESM plugin)
+
+Generate a ready-to-drop dual v1/v2 ESM plugin (`setup(ctx)` for OpenCode v2 + `server(input)` for OpenCode v1) that runs `agent-fast snapshot --agent opencode` once per session/directory with a 1000 ms timeout and fails open on errors:
+
+```bash
+mkdir -p ~/.config/opencode/plugins
+agent-fast hook-config --agent opencode --bin ~/.local/bin/agent-fast \
+  > ~/.config/opencode/plugins/agent-fast-snapshot.mjs
+```
 
 ### Google Antigravity (`SessionStart` snapshot + 2 eager MCP tools)
 
-Install the lightweight Antigravity plugin (`plugin.json`, `mcp_config.json`, `hooks.json`, and concise `rules/AGENTS.md` tailored for `agent-ready`):
+Install the lightweight Antigravity plugin (`plugin.json`, `mcp_config.json`, `hooks.json` with `"enabled": true`, and empirical routing triggers in `rules/AGENTS.md` tailored for `agent-ready`):
 
 ```bash
 agent-fast install-plugin --bin ~/.local/bin/agent-fast
@@ -82,8 +100,11 @@ Start a new Antigravity session to activate the hook and eager MCP tools.
 ## CLI Usage
 
 ```bash
-# Inspect the workspace snapshot for the current repository
+# Inspect the full workspace snapshot for the current repository
 agent-fast snapshot --agent plain --cwd .
+
+# Inspect the compact (<=500 B, 1-level tree) subagent snapshot
+agent-fast snapshot --agent plain --cwd . --compact
 
 # Run concurrent searches from the CLI (useful for scripts & subagents)
 agent-fast search --cwd . --text "SessionStart" --glob "**/*.go" --git "status --short"
@@ -110,7 +131,8 @@ Measured with `hyperfine --warmup 3` on Apple Silicon (`darwin/arm64`) for a liv
 
 ## Safety & Reliability
 
-- **Strict read-only `git` in `batch_search`**: runs `git` directly (never `sh -c`) with an explicit allowlist of read-only subcommands (`status`, `diff`, `log`, `show`, `branch`, `rev-parse`, `ls-files`, `blame`, `shortlog`, `describe`, `tag`, `remote`) and blocks mutating or config-injection flags (`-c`, `--ext-diff`, `branch -D`, `tag <name>`, etc.).
+- **Strict read-only `git` in `batch_search`**: runs `git` directly (never `sh -c`) with an explicit allowlist of read-only subcommands (`status`, `diff`, `log`, `show`, `branch`, `rev-parse`, `ls-files`, `ls-tree`, `merge-base`, `worktree list`, `stash list`/`show`, `blame`, `shortlog`, `describe`, `tag`, `remote`), passes `--no-ext-diff` on diff/show/log/stash, and blocks mutating or config-injection flags (`-c`, `worktree add/remove/prune`, `stash push/pop/drop`, `branch -D`, `tag <name>`, etc.).
+- **Stat-first diff compaction & enriched `PATH`**: `batch_search` preserves a per-file `(+A/-D)` diff index before truncating over-budget `git diff`/`show` output inside `≤ 8.8 KB`; `batch_search` and `apply_edits.verify` probe standard user bin dirs (`~/.local/bin`, `~/.cargo/bin`, `~/.local/share/mise/shims`, `/opt/homebrew/bin`, `/usr/local/bin`) once via `sync.Once` without overriding existing `PATH` precedence.
 - **Safe `apply_edits`**: rejects binary, UTF-16, and invalid UTF-8 files; preserves UTF-8 BOM, CRLF/LF line endings, file permissions, and symlinks; writes atomically via same-directory temp file + rename with full rollback on failure (or per-file commits under `bestEffort: true`); returns closest-line hints on drifted targets.
 - **No silent `$HOME`/`/` scans**: refuses to scan broad system/home directories unless explicitly requested.
 

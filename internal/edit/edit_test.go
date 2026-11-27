@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Dankosik/agent-fast/internal/budget"
 )
 
 func mustRaw(t *testing.T, v any) json.RawMessage {
@@ -165,5 +167,29 @@ func TestRejectsNonUTF8AndBinary(t *testing.T) {
 	}, "")
 	if !res2.IsError {
 		t.Fatalf("expected rejection of overwriting binary file")
+	}
+}
+
+func TestVerifyUsesEnrichedPATH(t *testing.T) {
+	dir := t.TempDir()
+	outFile := filepath.Join(dir, "path.txt")
+
+	res := Run(context.Background(), Input{
+		Cwd: dir,
+		EditsRaw: mustRaw(t, []map[string]any{
+			{"path": "note.txt", "create": "hello\n"},
+		}),
+		VerifyRaw: mustRaw(t, `printf '%s' "$PATH" > path.txt`),
+	}, "")
+
+	if res.IsError {
+		t.Fatalf("unexpected error:\n%s", res.Text)
+	}
+	got, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != budget.EnrichedPATH() {
+		t.Fatalf("verify PATH mismatch:\ngot:  %q\nwant: %q", string(got), budget.EnrichedPATH())
 	}
 }

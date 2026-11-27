@@ -26,6 +26,16 @@ jobs:
         run: |
           go vet ./...
           go test -race -v ./...
+      - name: Lint and dry-run installer
+        run: |
+          bash -n install.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck install.sh
+          elif [ "${RUNNER_OS:-}" = "Linux" ]; then
+            echo "shellcheck not found on Linux runner" >&2
+            exit 1
+          fi
+          ./install.sh --dry-run --version v0.2.0
       - name: Build binary
         run: |
           go build -trimpath -ldflags "-s -w -X main.Version=ci" -o agent-fast ./cmd/agent-fast

@@ -6,6 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/Dankosik/agent-fast/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Dankosik/agent-fast/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/Dankosik/agent-fast/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/Dankosik/agent-fast"></a>
   <img alt="Go >= 1.24" src="https://img.shields.io/badge/go-%3E%3D1.24-00ADD8">
   <img alt="Dependencies 0" src="https://img.shields.io/badge/dependencies-0-brightgreen">
   <img alt="License MIT" src="https://img.shields.io/badge/license-MIT-blue">
@@ -19,7 +20,7 @@ If you already use a CLI toolkit like [`agent-ready`](https://github.com/Dankosi
 
 `agent-fast` focuses strictly on the **two remaining latency bottlenecks** in one tiny static Go binary with **zero external dependencies**:
 
-1. **Cross-agent `SessionStart` & `SubagentStart` workspace snapshot (`agent-fast snapshot`)** — runs once at startup (~35 ms mean, `≤ 1.5 KB` UTF-8 full or `≤ 500 B` `--compact`) across **Claude Code, Codex CLI, Google Antigravity, Cursor, OpenCode, and Qwen Code**. Eliminates 1–3 cold-start orientation turns with 100% prompt-cache determinism (zero `time.Now()` / volatile relative ages):
+1. **Cross-agent `SessionStart` & `SubagentStart` workspace snapshot (`agent-fast snapshot`)** — runs once at startup (~13 ms mean, `≤ 1.5 KB` UTF-8 full or `≤ 500 B` `--compact`) across **Claude Code, Codex CLI, Google Antigravity, Cursor, OpenCode, and Qwen Code**. Eliminates 1–3 cold-start orientation turns with 100% prompt-cache determinism (zero `time.Now()` / volatile relative ages):
    - **Strict per-section budgets**: caps `header+git` (`≤ 520 B`, or `≤ 320 B` on Claude) and `meta+docs` (`≤ 380 B`) so the 2-level `tree:` (with root files packed onto one line) is guaranteed to survive inside `≤ 1.5 KB`.
    - **Zero-spawn `.git` inspection + feature-branch diffstat**: parses `.git` (dir or linked worktree), `commondir`, worktree list (`wt:`), `subpath:`, HEAD `@sha`, and base ref (`origin/HEAD` / `packed-refs`) in pure Go (0 extra spawns on default branches); runs `rev-list` + `diff --shortstat` in parallel only on feature branches (`vs origin/main: +A/-B commits, K files (+X/-Y)`).
    - **Explicit `codegraph` tri-state (0 spawns)**: compares `.codegraph/` / `.codegraph-wsl/` DB mtime against HEAD's commit timestamp (`ready`, `stale`, `none in worktree (main repo indexed)`, or `none`).
@@ -38,15 +39,42 @@ If you already use a CLI toolkit like [`agent-ready`](https://github.com/Dankosi
 
 ---
 
-## Install
+## Quick Start
 
-Requires **Go >= 1.24** (zero third-party modules):
+### 1. Version-pinned installer (recommended — macOS & Linux, `arm64`/`amd64`)
+
+Downloads the prebuilt static binary for your platform, verifies its **SHA-256** digest against `SHA256SUMS` (fails closed on mismatch), and atomically installs to `~/.local/bin/agent-fast` without `sudo`:
 
 ```bash
-go install github.com/Dankosik/agent-fast/cmd/agent-fast@latest
+curl -fsSL https://raw.githubusercontent.com/Dankosik/agent-fast/v0.2.0/install.sh | AGENT_FAST_VERSION=v0.2.0 bash
 ```
 
-Or build from source:
+Optional overrides: `AGENT_FAST_BIN_DIR=/custom/bin` (or `--bin-dir`), `--dry-run`, and `GITHUB_TOKEN` (sent strictly to `api.github.com` when resolving latest).
+
+### 2. Go install (requires Go >= 1.24, zero external modules)
+
+```bash
+go install github.com/Dankosik/agent-fast/cmd/agent-fast@v0.2.0
+```
+
+### 3. Manual GitHub Releases download
+
+Download `agent-fast-v0.2.0-<os>-<arch>.tar.gz` and `SHA256SUMS` from the [`v0.2.0` release](https://github.com/Dankosik/agent-fast/releases/tag/v0.2.0):
+
+```bash
+TAG=v0.2.0
+OS=darwin   # or linux
+ARCH=arm64  # or amd64
+ARCHIVE="agent-fast-${TAG}-${OS}-${ARCH}.tar.gz"
+
+curl -fsSLO "https://github.com/Dankosik/agent-fast/releases/download/${TAG}/${ARCHIVE}"
+curl -fsSLO "https://github.com/Dankosik/agent-fast/releases/download/${TAG}/SHA256SUMS"
+grep " ${ARCHIVE}\$" SHA256SUMS | shasum -a 256 -c -   # use sha256sum -c - on Linux
+tar -xzf "${ARCHIVE}"
+install -m 755 "agent-fast-${TAG}-${OS}-${ARCH}/agent-fast" "$HOME/.local/bin/agent-fast"
+```
+
+### 4. Build from source
 
 ```bash
 git clone https://github.com/Dankosik/agent-fast.git
@@ -57,9 +85,43 @@ make install   # installs ~/.local/bin/agent-fast
 
 ---
 
+## What Gets Injected
+
+Running `agent-fast snapshot --agent plain --cwd .` on this repository emits a deterministic, cache-friendly snapshot (`≤ 1.5 KB` full, `≤ 500 B` with `--compact`):
+
+```text
+[Workspace Snapshot] agent-fast
+git: main @6713fde (clean)
+commits:
+  6713fde Refactor into cohesive modular Go files (<=450 lines/file)
+  fd2c0d8 Release v0.2.0: cross-agent snapshots, compact subagents, and MCP...
+codegraph: none
+go: github.com/Dankosik/agent-fast (go 1.24)
+tools: Makefile (build, test, vet, check, install, install-plugin, clean), ci (2 workflows)
+docs: README.md
+tree:
+  .github/ [workflows/]
+  cmd/ [agent-fast/]
+  internal/ [budget/, edit/, mcp/, search/, snapshot/]
+  .gitignore, CHANGELOG.md, LICENSE, Makefile, README.md, SECURITY.md, go.mod, install.sh
+```
+
+On feature branches and linked worktrees, `git:` automatically adds `wt:` and `vs <base>: +A/-B commits, K files (+X/-Y)` in parallel; multi-root workspaces append compact `also:` lines; `--compact` trims to a 1-level tree inside `≤ 500 B`.
+
+---
+
 ## Setup per Agent
 
-### Claude Code / Codex CLI / Cursor / Qwen Code (snapshot hooks — no MCP needed)
+| Agent | Integration | Target Config | Subagent Mode | Setup Command |
+| :--- | :--- | :--- | :--- | :--- |
+| **Claude Code** | `SessionStart` + `SubagentStart` (delta mode) | `~/.claude/settings.json` | `--compact` (`≤ 500 B`) | `agent-fast hook-config --agent claude` |
+| **Codex CLI** | `SessionStart` only | `~/.codex/hooks.json` | Omitted (preserves prefix cache) | `agent-fast hook-config --agent codex` |
+| **Google Antigravity** | `SessionStart` + 2 eager MCP tools | `~/.gemini/config/plugins/agent-fast` | — | `agent-fast install-plugin` |
+| **Cursor** | `sessionStart` + `subagentStart` | `~/.cursor/hooks.json` | `--compact` (`≤ 500 B`) | `agent-fast hook-config --agent cursor` |
+| **OpenCode** | Zero-dep dual v1/v2 ESM plugin | `~/.config/opencode/plugins/agent-fast-snapshot.mjs` | Cached per session/dir | `agent-fast hook-config --agent opencode` |
+| **Qwen Code** | `SessionStart` + `SubagentStart` (ms timeout) | `~/.qwen/settings.json` | `--compact` (`≤ 500 B`) | `agent-fast hook-config --agent qwen` |
+
+### Claude Code, Codex CLI, Cursor, and Qwen Code (snapshot hooks — no MCP needed)
 
 Generate ready-to-merge hook JSON for your agent:
 
@@ -100,6 +162,9 @@ Start a new Antigravity session to activate the hook and eager MCP tools.
 ## CLI Usage
 
 ```bash
+# Check installed version
+agent-fast version
+
 # Inspect the full workspace snapshot for the current repository
 agent-fast snapshot --agent plain --cwd .
 
@@ -120,21 +185,54 @@ agent-fast mcp --tools batch_search,apply_edits --schema-compat standard
 
 ## Benchmarks
 
-Measured with `hyperfine --warmup 3` on Apple Silicon (`darwin/arm64`) for a live `SessionStart` hook invocation on this repository:
+Measured with `hyperfine --warmup 3` on Apple Silicon (`darwin/arm64`) for live `SessionStart` hook invocations (`v0.2.0`):
 
-| Implementation | Mean ± σ | Min … Max |
+| Implementation / Scenario | Mean ± σ | Min … Max |
 | :--- | ---: | ---: |
-| **`agent-fast snapshot` (Go static binary)** | **35.2 ms ± 5.6 ms** | 28.4 ms … 70.7 ms |
+| **`agent-fast snapshot` (clean repo)** | **13.2 ms ± 3.2 ms** | 9.9 ms … 28.2 ms |
+| **`agent-fast snapshot` (linked feature worktree + diffstat)** | **18.2 ms ± 5.2 ms** | 12.6 ms … 72.9 ms |
 | Node.js `session-start.mjs` baseline | 117.7 ms ± 29.1 ms | 77.9 ms … 180.3 ms |
 
 ---
 
 ## Safety & Reliability
 
+- **Fail-closed release verification**: `install.sh` verifies archive integrity via `SHA256SUMS` (`sha256sum` on Linux, `shasum -a 256` on macOS), installs atomically without `sudo`, cleans temporary directories on exit, and sends optional `GITHUB_TOKEN` exclusively to `api.github.com`.
 - **Strict read-only `git` in `batch_search`**: runs `git` directly (never `sh -c`) with an explicit allowlist of read-only subcommands (`status`, `diff`, `log`, `show`, `branch`, `rev-parse`, `ls-files`, `ls-tree`, `merge-base`, `worktree list`, `stash list`/`show`, `blame`, `shortlog`, `describe`, `tag`, `remote`), passes `--no-ext-diff` on diff/show/log/stash, and blocks mutating or config-injection flags (`-c`, `worktree add/remove/prune`, `stash push/pop/drop`, `branch -D`, `tag <name>`, etc.).
 - **Stat-first diff compaction & enriched `PATH`**: `batch_search` preserves a per-file `(+A/-D)` diff index before truncating over-budget `git diff`/`show` output inside `≤ 8.8 KB`; `batch_search` and `apply_edits.verify` probe standard user bin dirs (`~/.local/bin`, `~/.cargo/bin`, `~/.local/share/mise/shims`, `/opt/homebrew/bin`, `/usr/local/bin`) once via `sync.Once` without overriding existing `PATH` precedence.
 - **Safe `apply_edits`**: rejects binary, UTF-16, and invalid UTF-8 files; preserves UTF-8 BOM, CRLF/LF line endings, file permissions, and symlinks; writes atomically via same-directory temp file + rename with full rollback on failure (or per-file commits under `bestEffort: true`); returns closest-line hints on drifted targets.
 - **No silent `$HOME`/`/` scans**: refuses to scan broad system/home directories unless explicitly requested.
+
+---
+
+## Update & Uninstall
+
+### Update
+
+Re-run the pinned installer for the new release tag (or `go install github.com/Dankosik/agent-fast/cmd/agent-fast@vX.Y.Z`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Dankosik/agent-fast/v0.2.0/install.sh | AGENT_FAST_VERSION=v0.2.0 bash
+```
+
+If you use Google Antigravity, re-run `agent-fast install-plugin --bin ~/.local/bin/agent-fast` to refresh `plugin.json`, `hooks.json`, and `rules/AGENTS.md`.
+
+### Uninstall
+
+```bash
+rm -f ~/.local/bin/agent-fast
+rm -rf ~/.gemini/config/plugins/agent-fast                    # Google Antigravity plugin
+rm -f ~/.config/opencode/plugins/agent-fast-snapshot.mjs      # OpenCode plugin
+```
+
+Then remove the `agent-fast snapshot` hook entries from any configured `~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.cursor/hooks.json`, or `~/.qwen/settings.json`.
+
+---
+
+## Changelog & Security
+
+- See [CHANGELOG.md](CHANGELOG.md) for release notes.
+- See [SECURITY.md](SECURITY.md) for vulnerability reporting.
 
 ## Acknowledgements
 

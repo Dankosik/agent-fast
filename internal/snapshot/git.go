@@ -1,0 +1,253 @@
+package snapshot
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"os/exec"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+var hardenedGitArgs = []string{
+	"--no-optional-locks",
+	"-c", "core.fsmonitor=false",
+	"-c", "core.quotePath=false",
+	"-c", "gpg.program=false",
+	"-c", "gpg.openpgp.program=false",
+	"-c", "gpg.ssh.program=false",
+	"-c", "gpg.x509.program=false",
+	"--no-pager",
+}
+
+var (
+	aheadRe     = regexp.MustCompile(`ahead (\d+)`)
+	behindRe    = regexp.MustCompile(`behind (\d+)`)
+	diffFilesRe = regexp.MustCompile(`(\d+)\s+files?\s+changed`)
+	diffInsRe   = regexp.MustCompile(`(\d+)\s+insertions?\(\+\)`)
+	diffDelRe   = regexp.MustCompile(`(\d+)\s+deletions?\(-\)`)
+)
+
+// ---------------------------------------------------------------------------
+// Git subprocess probing (parallel; 0 extra spawns on default branch)
+// ---------------------------------------------------------------------------
+
+type commitEntry struct {
+	sha     string
+	subject string
+}
+
+type gitProbeResult struct {
+	meta           *gitMeta
+	statusOK       bool
+	branch         string
+	upstreamAhead  int
+	upstreamBehind int
+	upstreamGone   bool
+	headSHA        string
+	headCommitTime int64
+	dirty          []string
+	commits        []commitEntry
+	hasBaseDiff    bool
+	baseAhead      int
+	baseBehind     int
+	diffFiles      int
+	diffIns        int
+	diffDel        int
+}
+
+func runGit(ctx context.Context, dir string, args ...string) (string, error) {
+	fullArgs := make([]string, 0, len(hardenedGitArgs)+len(args))
+	fullArgs = append(fullArgs, hardenedGitArgs...)
+	fullArgs = append(fullArgs, args...)
+
+	cmd := exec.CommandContext(ctx, "git", fullArgs...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(),
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_OPTIONAL_LOCKS=0",
+		"LC_ALL=C",
+	)
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	if err := cmd.Run(); err != nil {
+		return "", err
+	}
+	return stdout.String(), nil
+}
+
+func probeGit(ctx context.Context, dir string, meta *gitMeta, opts Options) gitProbeResult {
+	res := gitProbeResult{meta: meta}
+	if meta == nil {
+		return res
+	}
+
+	needCommits := !opts.Compact && opts.Agent != AgentClaude
+	wantBaseDiff := !meta.isOnDefaultBranch() && meta.baseRef != ""
+
+	var (
+		wg         sync.WaitGroup
+		statusOut  string
+		statusErr  error
+		logOut     string
+		revListOut string
+		revListErr error
+		shortStat  string
+	)
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		statusOut, statusErr = runGit(ctx, dir, "status", "--porcelain=v1", "-b", "--untracked-files=normal", "--", ".")
+	}()
+	go func() {
+		defer wg.Done()
+		if needCommits {
+			logOut, _ = runGit(ctx, dir, "log", "-n", "2", "--format=%h %ct %s")
+		} else {
+			logOut, _ = runGit(ctx, dir, "log", "-n", "1", "--format=%h %ct")
+		}
+	}()
+
+	var diffCancel context.CancelFunc
+	if wantBaseDiff {
+		diffTimeout := 250 * time.Millisecond
+		if opts.GitTimeout > 600*time.Millisecond {
+			diffTimeout = opts.GitTimeout / 2
+		}
+		var diffCtx context.Context
+		diffCtx, diffCancel = context.WithTimeout(ctx, diffTimeout)
+		revRange := meta.baseRef + "...HEAD"
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			revListOut, revListErr = runGit(diffCtx, dir, "rev-list", "--left-right", "--count", revRange)
+		}()
+		go func() {
+			defer wg.Done()
+			shortStat, _ = runGit(diffCtx, dir, "diff", "--no-ext-diff", "--shortstat", revRange)
+		}()
+	}
+
+	wg.Wait()
+	if diffCancel != nil {
+		diffCancel()
+	}
+
+	if statusErr == nil && statusOut != "" {
+		res.statusOK = true
+		lines := strings.Split(strings.TrimRight(statusOut, "\r\n"), "\n")
+		for _, line := range lines {
+			if strings.HasPrefix(line, "## ") {
+				res.branch, res.upstreamAhead, res.upstreamBehind, res.upstreamGone = parseStatusBranch(line[3:])
+				continue
+			}
+			if strings.TrimSpace(line) != "" {
+				res.dirty = append(res.dirty, formatDirtyEntry(line))
+			}
+		}
+	}
+
+	if logTrimmed := strings.TrimSpace(logOut); logTrimmed != "" {
+		for idx, line := range strings.Split(logTrimmed, "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			parts := strings.SplitN(line, " ", 3)
+			if len(parts) < 2 {
+				continue
+			}
+			sha := parts[0]
+			ts, _ := strconv.ParseInt(parts[1], 10, 64)
+			if idx == 0 {
+				res.headSHA = sha
+				res.headCommitTime = ts
+			}
+			if needCommits && len(parts) == 3 {
+				res.commits = append(res.commits, commitEntry{
+					sha:     sha,
+					subject: strings.TrimSpace(parts[2]),
+				})
+			}
+		}
+	}
+
+	if wantBaseDiff && revListErr == nil {
+		fields := strings.Fields(strings.TrimSpace(revListOut))
+		if len(fields) == 2 {
+			behind, errL := strconv.Atoi(fields[0])
+			ahead, errR := strconv.Atoi(fields[1])
+			if errL == nil && errR == nil {
+				res.hasBaseDiff = true
+				res.baseBehind = behind
+				res.baseAhead = ahead
+				res.diffFiles, res.diffIns, res.diffDel = parseDiffShortstat(shortStat)
+			}
+		}
+	}
+
+	return res
+}
+
+func parseStatusBranch(body string) (branch string, ahead int, behind int, gone bool) {
+	body = strings.TrimSpace(body)
+	for _, prefix := range []string{"No commits yet on ", "Initial commit on "} {
+		if strings.HasPrefix(body, prefix) {
+			rest := strings.TrimPrefix(body, prefix)
+			if i := strings.Index(rest, "..."); i >= 0 {
+				rest = rest[:i]
+			}
+			return strings.TrimSpace(rest) + " (unborn)", 0, 0, false
+		}
+	}
+	if strings.HasPrefix(body, "HEAD (no branch)") {
+		return "HEAD (detached)", 0, 0, false
+	}
+
+	if lb := strings.LastIndex(body, " ["); lb >= 0 && strings.HasSuffix(body, "]") {
+		bracket := body[lb+2 : len(body)-1]
+		body = body[:lb]
+		if m := aheadRe.FindStringSubmatch(bracket); len(m) == 2 {
+			ahead, _ = strconv.Atoi(m[1])
+		}
+		if m := behindRe.FindStringSubmatch(bracket); len(m) == 2 {
+			behind, _ = strconv.Atoi(m[1])
+		}
+		if strings.Contains(bracket, "gone") {
+			gone = true
+		}
+	}
+	if i := strings.Index(body, "..."); i >= 0 {
+		body = body[:i]
+	}
+	return strings.TrimSpace(body), ahead, behind, gone
+}
+
+func formatDirtyEntry(line string) string {
+	if len(line) < 4 {
+		return strings.TrimSpace(line)
+	}
+	xy := strings.TrimSpace(line[:2])
+	path := strings.TrimSpace(line[3:])
+	if xy == "" {
+		return path
+	}
+	return xy + " " + path
+}
+
+func parseDiffShortstat(raw string) (files, ins, del int) {
+	if m := diffFilesRe.FindStringSubmatch(raw); len(m) == 2 {
+		files, _ = strconv.Atoi(m[1])
+	}
+	if m := diffInsRe.FindStringSubmatch(raw); len(m) == 2 {
+		ins, _ = strconv.Atoi(m[1])
+	}
+	if m := diffDelRe.FindStringSubmatch(raw); len(m) == 2 {
+		del, _ = strconv.Atoi(m[1])
+	}
+	return files, ins, del
+}

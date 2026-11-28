@@ -67,6 +67,49 @@ var ignoredRootFiles = map[string]struct{}{
 	".env.development": {},
 	".env.production":  {},
 	".env.test":        {},
+
+	// Machine-generated lockfiles (package managers are already surfaced in meta).
+	"Cargo.lock":        {},
+	"go.sum":            {},
+	"package-lock.json": {},
+	"pnpm-lock.yaml":    {},
+	"yarn.lock":         {},
+	"bun.lock":          {},
+	"bun.lockb":         {},
+	"uv.lock":           {},
+	"poetry.lock":       {},
+	"Pipfile.lock":      {},
+	"pdm.lock":          {},
+	"flake.lock":        {},
+	"Gemfile.lock":      {},
+	"composer.lock":     {},
+
+	// Universal legal, community, and ignore boilerplate with near-zero startup orientation signal.
+	"LICENSE":            {},
+	"LICENSE.md":         {},
+	"LICENSE.txt":        {},
+	"LICENSE-MIT":        {},
+	"LICENSE-APACHE":     {},
+	"COPYING":            {},
+	"NOTICE":             {},
+	"CHANGELOG.md":       {},
+	"CHANGES.md":         {},
+	"HISTORY.md":         {},
+	"CONTRIBUTING.md":    {},
+	"CODE_OF_CONDUCT.md": {},
+	"SECURITY.md":        {},
+	"AUTHORS":            {},
+	"AUTHORS.md":         {},
+	"MAINTAINERS.md":     {},
+	"SUPPORT.md":         {},
+	".gitignore":         {},
+	".gitattributes":     {},
+	".gitmodules":        {},
+	".editorconfig":      {},
+	".dockerignore":      {},
+	".npmignore":         {},
+	".prettierignore":    {},
+	".eslintignore":      {},
 }
 
 func isIgnoredRootFile(name string) bool {
@@ -572,4 +615,151 @@ func countDirItems(searchDirs []string, relParts ...string) int {
 		}
 	}
 	return 0
+}
+
+// dedupeTreeWithMeta removes root manifests, tool configs, single-purpose CI/skills
+// dotdirs, and doc directories from tree: whenever they were already emitted in
+// metaDocs. Doc directories are preserved if removing them would leave tree:
+// with no non-doc content (e.g., pure documentation repositories).
+func dedupeTreeWithMeta(info treeInfo, metaDocs string) treeInfo {
+	if metaDocs == "" {
+		return info
+	}
+
+	omitFiles := make(map[string]struct{})
+	omitDocDirs := make(map[string]struct{})
+	hasCI := false
+	hasAgentSkills := false
+
+	for _, line := range strings.Split(metaDocs, "\n") {
+		switch {
+		case strings.HasPrefix(line, "go: ") && !strings.HasPrefix(line, "go: subdirs ["):
+			omitFiles["go.mod"] = struct{}{}
+		case strings.HasPrefix(line, "rust: ") && !strings.HasPrefix(line, "rust: subdirs ["):
+			omitFiles["Cargo.toml"] = struct{}{}
+		case strings.HasPrefix(line, "node: ") && !strings.HasPrefix(line, "node: subdirs ["):
+			omitFiles["package.json"] = struct{}{}
+			if strings.Contains(line, "(workspace)") {
+				omitFiles["pnpm-workspace.yaml"] = struct{}{}
+			}
+		case strings.HasPrefix(line, "python: ") && !strings.HasPrefix(line, "python: subdirs ["):
+			omitFiles["pyproject.toml"] = struct{}{}
+		case strings.HasPrefix(line, "tools: "):
+			val := strings.TrimPrefix(line, "tools: ")
+			for _, tok := range splitTopLevelCSV(val) {
+				switch toolItemHead(tok) {
+				case "go.work":
+					omitFiles["go.work"] = struct{}{}
+				case "mise.toml":
+					omitFiles["mise.toml"] = struct{}{}
+				case ".mise.toml":
+					omitFiles[".mise.toml"] = struct{}{}
+				case "justfile":
+					omitFiles["justfile"] = struct{}{}
+					omitFiles["Justfile"] = struct{}{}
+					omitFiles[".justfile"] = struct{}{}
+				case "Taskfile.yml":
+					omitFiles["Taskfile.yml"] = struct{}{}
+				case "Taskfile.yaml":
+					omitFiles["Taskfile.yaml"] = struct{}{}
+				case "Makefile":
+					omitFiles["Makefile"] = struct{}{}
+				case "ci":
+					hasCI = true
+				}
+			}
+		case strings.HasPrefix(line, "docs: "):
+			val := strings.TrimPrefix(line, "docs: ")
+			for _, tok := range splitTopLevelCSV(val) {
+				switch toolItemHead(tok) {
+				case "docs/":
+					omitDocDirs["docs"] = struct{}{}
+				case "decisions/":
+					omitDocDirs["decisions"] = struct{}{}
+				case "plans/":
+					omitDocDirs["plans"] = struct{}{}
+				case "specs/":
+					omitDocDirs["specs"] = struct{}{}
+				case ".agents/skills/":
+					hasAgentSkills = true
+				}
+			}
+		}
+	}
+
+	out := info
+	if len(omitFiles) > 0 && len(info.files) > 0 {
+		filtered := make([]string, 0, len(info.files))
+		for _, f := range info.files {
+			if _, drop := omitFiles[f]; !drop {
+				filtered = append(filtered, f)
+			}
+		}
+		out.files = filtered
+	}
+
+	if len(info.dirs) > 0 && (hasCI || hasAgentSkills || len(omitDocDirs) > 0) {
+		nonDocDirs := make([]treeDirEntry, 0, len(info.dirs))
+		docDirs := make([]treeDirEntry, 0, len(omitDocDirs))
+		for _, d := range info.dirs {
+			if hasCI && d.name == ".github" && isSingleChildDir(d, "workflows/") {
+				continue
+			}
+			if hasAgentSkills && d.name == ".agents" && isSingleChildDir(d, "skills/") {
+				continue
+			}
+			if _, isDoc := omitDocDirs[d.name]; isDoc {
+				docDirs = append(docDirs, d)
+				continue
+			}
+			nonDocDirs = append(nonDocDirs, d)
+		}
+		if len(nonDocDirs) > 0 || len(out.files) > 0 || info.omittedDirs > 0 {
+			out.dirs = nonDocDirs
+		} else {
+			out.dirs = docDirs
+		}
+	}
+
+	return out
+}
+
+func isSingleChildDir(d treeDirEntry, onlyChild string) bool {
+	return d.extra == 0 && len(d.children) == 1 && d.children[0] == onlyChild
+}
+
+func splitTopLevelCSV(s string) []string {
+	var parts []string
+	depth := 0
+	start := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(', '[':
+			depth++
+		case ')', ']':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				if tok := strings.TrimSpace(s[start:i]); tok != "" {
+					parts = append(parts, tok)
+				}
+				start = i + 1
+			}
+		}
+	}
+	if tok := strings.TrimSpace(s[start:]); tok != "" {
+		parts = append(parts, tok)
+	}
+	return parts
+}
+
+func toolItemHead(tok string) string {
+	tok = strings.TrimSpace(tok)
+	if idx := strings.IndexAny(tok, " (["); idx >= 0 {
+		tok = tok[:idx]
+	}
+	tok = strings.TrimSuffix(tok, "...")
+	return strings.TrimSpace(tok)
 }

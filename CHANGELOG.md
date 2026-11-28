@@ -4,6 +4,18 @@ All notable changes to `agent-fast` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.3.1] - 2026-11-28
+
+### Changed
+
+- **Cross-section `tree:` deduplication**: omits root manifests and tool configs (`go.mod`, `Cargo.toml`, `package.json`, `pnpm-workspace.yaml`, `pyproject.toml`, `Makefile`, `justfile`, `mise.toml`, `Taskfile.yml`, `go.work`), single-purpose `.github/ [workflows/]` and `.agents/ [skills/]` directories, and doc directories (`docs/`, `decisions/`, `plans/`, `specs/`) from `tree:` whenever they were already emitted in `meta`/`tools`/`docs` (preserving doc directories in pure-documentation repos and keeping items truncated by tight budgets).
+- **Lockfile and repo boilerplate filtering in `tree:`**: filters machine-generated lockfiles (`Cargo.lock`, `go.sum`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock*`, `uv.lock`, `poetry.lock`, `pdm.lock`, `Pipfile.lock`, `flake.lock`, `Gemfile.lock`, `composer.lock`) and low-signal root boilerplate (`LICENSE*`, `CHANGELOG.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `.gitignore`, `.gitattributes`, `.editorconfig`, `.dockerignore`, etc.) while keeping actionable files (`.env.example`, `Dockerfile`, `install.sh`).
+- **Boilerplate merge-commit filtering in `commits:`**: fetches up to 6 recent commits with parent counts and skips 2-parent auto-generated merge subjects (`Merge pull request #...`, `Merge branch '...'`, `Merge remote-tracking branch '...'`, `Merge tag '...'`, `Auto-merge ...`) so `commits:` surfaces substantive changes while keeping the real `HEAD` `@sha` and commit timestamp (including `codegraph` freshness checks), 1-parent squash merges, and custom merge subjects.
+
+### Added
+
+- **Richer Rust and Python metadata**: parses single-crate `Cargo.toml` for crate `name`, `edition`, and `rust-version` (plus `[workspace.package]` edition/MSRV on workspaces), and parses `pyproject.toml` + lockfiles for project `name`, package manager (`uv`/`poetry`/`pdm`/`pipenv`/`hatch`), and `requires-python` (with fallback to `rust: cargo crate` / `python: pyproject.toml`).
+
 ## [v0.3.0] - 2026-11-28
 
 ### Fixed

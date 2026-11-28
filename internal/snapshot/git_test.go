@@ -485,3 +485,66 @@ func TestChainedSymrefToPackedRefAndSubsecondCodeGraph(t *testing.T) {
 		t.Fatalf("expected same-second newer HEAD mtime to report stale, got %q", got)
 	}
 }
+
+func TestCommitsSkipsBoilerplateMergeCommits(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFile(t, filepath.Join(dir, "main.go"), "package main\n")
+	runGitTest(t, dir, "init", "-b", "main")
+	runGitTest(t, dir, "add", "main.go")
+	runGitTest(t, dir, "commit", "-m", "feat: initial implementation")
+
+	// Branch off and add a real commit.
+	runGitTest(t, dir, "checkout", "-b", "release/v0.1.1")
+	writeTestFile(t, filepath.Join(dir, "fix.go"), "package main\n// fix\n")
+	runGitTest(t, dir, "add", "fix.go")
+	runGitTest(t, dir, "commit", "-m", "fix(ci): align directory accounting")
+
+	// Advance main so merge creates a real 2-parent merge commit, simulating GitHub PR merge.
+	runGitTest(t, dir, "checkout", "main")
+	writeTestFile(t, filepath.Join(dir, "notes.txt"), "main note\n")
+	runGitTest(t, dir, "add", "notes.txt")
+	runGitTest(t, dir, "commit", "-m", "docs: add release notes")
+	runGitTest(t, dir, "merge", "--no-ff", "release/v0.1.1", "-m", "Merge pull request #3 from user/release/v0.1.1")
+
+	mergeSHA := runGitTest(t, dir, "rev-parse", "--short=7", "HEAD")
+
+	opts := DefaultOptions()
+	opts.GitTimeout = 2 * time.Second
+	out := Build(context.Background(), dir, opts)
+
+	// Header must keep real HEAD SHA (the merge commit).
+	if !strings.Contains(out, "git: main @"+mergeSHA) {
+		t.Fatalf("expected header to report actual HEAD merge SHA @%s:\n%s", mergeSHA, out)
+	}
+	// commits: must skip the boilerplate PR merge subject and show the 2 real commits.
+	if strings.Contains(out, "Merge pull request #3") {
+		t.Errorf("commits: should skip boilerplate PR merge commit:\n%s", out)
+	}
+	for _, want := range []string{"fix(ci): align directory accounting", "docs: add release notes"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("commits: missing substantive commit %q:\n%s", want, out)
+		}
+	}
+
+	// Custom non-boilerplate 2-parent merge commit must be kept.
+	runGitTest(t, dir, "checkout", "-b", "feat/custom-merge")
+	writeTestFile(t, filepath.Join(dir, "schema.sql"), "CREATE TABLE t (id INT);\n")
+	runGitTest(t, dir, "add", "schema.sql")
+	runGitTest(t, dir, "commit", "-m", "feat: add schema")
+	runGitTest(t, dir, "checkout", "main")
+	runGitTest(t, dir, "merge", "--no-ff", "feat/custom-merge", "-m", "Merge schema migration v2 with backfill")
+
+	outCustom := Build(context.Background(), dir, opts)
+	if !strings.Contains(outCustom, "Merge schema migration v2 with backfill") {
+		t.Errorf("commits: should retain custom non-boilerplate merge commit:\n%s", outCustom)
+	}
+
+	// 1-parent commit whose subject starts with "Merge branch 'x'" must NOT be skipped.
+	writeTestFile(t, filepath.Join(dir, "single.txt"), "1\n")
+	runGitTest(t, dir, "add", "single.txt")
+	runGitTest(t, dir, "commit", "-m", "Merge branch 'squashed-fix' notes")
+	outSingle := Build(context.Background(), dir, opts)
+	if !strings.Contains(outSingle, "Merge branch 'squashed-fix' notes") {
+		t.Errorf("commits: should retain 1-parent commit even with Merge prefix:\n%s", outSingle)
+	}
+}

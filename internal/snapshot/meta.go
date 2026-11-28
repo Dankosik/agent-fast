@@ -58,22 +58,10 @@ func probeProjectMeta(dir, gitRoot string, agent AgentFormat) projectMetaResult 
 		}
 	}
 
-	// 2. Rust (Cargo.toml + [workspace].members up to 6 entries)
+	// 2. Rust (Cargo.toml: workspace members/edition or single-crate name/edition/rust-version)
 	if raw, _, err := readFirstSmallFile(searchDirs, "Cargo.toml", 65536); err == nil {
-		isWS, members := parseCargoWorkspaceMembers(string(raw))
-		if isWS {
-			if len(members) > 0 {
-				extra := ""
-				if len(members) > 6 {
-					extra = fmt.Sprintf(", +%d", len(members)-6)
-					members = members[:6]
-				}
-				res.langLines = append(res.langLines, fmt.Sprintf("rust: cargo workspace [%s%s]", strings.Join(members, ", "), extra))
-			} else {
-				res.langLines = append(res.langLines, "rust: cargo workspace")
-			}
-		} else {
-			res.langLines = append(res.langLines, "rust: cargo crate")
+		if rustLine := formatCargoMeta(parseCargoToml(string(raw))); rustLine != "" {
+			res.langLines = append(res.langLines, rustLine)
 		}
 	}
 
@@ -82,9 +70,9 @@ func probeProjectMeta(dir, gitRoot string, agent AgentFormat) projectMetaResult 
 		res.langLines = append(res.langLines, nodeLine)
 	}
 
-	// 4. Python (pyproject.toml)
-	if _, ok := findFirstRegularFile(searchDirs, "pyproject.toml"); ok {
-		res.langLines = append(res.langLines, "python: pyproject.toml")
+	// 4. Python (pyproject.toml + lockfile/tool PM + requires-python)
+	if pyLine := probePythonMeta(searchDirs); pyLine != "" {
+		res.langLines = append(res.langLines, pyLine)
 	}
 
 	// 4b. 1-level polyglot monorepo fallback when root has no language manifests.
@@ -104,14 +92,36 @@ func probeProjectMeta(dir, gitRoot string, agent AgentFormat) projectMetaResult 
 	return res
 }
 
+type cargoTomlMeta struct {
+	isWorkspace   bool
+	members       []string
+	pkgName       string
+	edition       string
+	rustVersion   string
+	wsEdition     string
+	wsRustVersion string
+}
+
 func parseCargoWorkspaceMembers(text string) (isWorkspace bool, members []string) {
+	m := parseCargoToml(text)
+	return m.isWorkspace, m.members
+}
+
+func parseCargoToml(text string) cargoTomlMeta {
 	sc := bufio.NewScanner(strings.NewReader(text))
-	inWorkspace := false
+	var res cargoTomlMeta
+	section := ""
 	collectingMembers := false
+	tripleQuote := ""
 	var buf strings.Builder
 
 	for sc.Scan() {
-		line := stripTOMLComment(sc.Text())
+		rawLine := sc.Text()
+		if tripleQuote != "" {
+			tripleQuote = updateTripleQuoteState(rawLine, tripleQuote, false)
+			continue
+		}
+		line := stripTOMLComment(rawLine)
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			continue
@@ -128,19 +138,16 @@ func parseCargoWorkspaceMembers(text string) (isWorkspace bool, members []string
 
 		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
 			sec := strings.TrimSpace(trimmed[1 : len(trimmed)-1])
-			if sec == "workspace" {
-				isWorkspace = true
-				inWorkspace = true
-			} else {
-				if strings.HasPrefix(sec, "workspace.") {
-					isWorkspace = true
-				}
-				inWorkspace = false
+			section = sec
+			if sec == "workspace" || strings.HasPrefix(sec, "workspace.") {
+				res.isWorkspace = true
 			}
 			continue
 		}
 
-		if inWorkspace && strings.HasPrefix(trimmed, "members") {
+		nextTriple := updateTripleQuoteState(rawLine, "", false)
+
+		if section == "workspace" && strings.HasPrefix(trimmed, "members") {
 			rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "members"))
 			if strings.HasPrefix(rest, "=") {
 				val := strings.TrimSpace(strings.TrimPrefix(rest, "="))
@@ -152,6 +159,45 @@ func parseCargoWorkspaceMembers(text string) (isWorkspace bool, members []string
 					}
 				}
 			}
+		} else if section == "package" || section == "workspace.package" {
+			if eq := indexUnquotedChar(trimmed, '='); eq > 0 {
+				key := strings.TrimSpace(trimmed[:eq])
+				val := parseTOMLStringValue(strings.TrimSpace(trimmed[eq+1:]))
+				if val != "" {
+					switch section {
+					case "package":
+						switch key {
+						case "name":
+							if res.pkgName == "" {
+								res.pkgName = val
+							}
+						case "edition":
+							if res.edition == "" {
+								res.edition = val
+							}
+						case "rust-version":
+							if res.rustVersion == "" {
+								res.rustVersion = val
+							}
+						}
+					case "workspace.package":
+						switch key {
+						case "edition":
+							if res.wsEdition == "" {
+								res.wsEdition = val
+							}
+						case "rust-version":
+							if res.wsRustVersion == "" {
+								res.wsRustVersion = val
+							}
+						}
+					}
+				}
+			}
+		}
+
+		if nextTriple != "" {
+			tripleQuote = nextTriple
 		}
 	}
 
@@ -167,11 +213,228 @@ func parseCargoWorkspaceMembers(text string) (isWorkspace bool, members []string
 				val = m[2]
 			}
 			if val != "" {
-				members = append(members, val)
+				res.members = append(res.members, val)
 			}
 		}
 	}
-	return isWorkspace, members
+	return res
+}
+
+func formatCargoMeta(m cargoTomlMeta) string {
+	formatDetails := func(edition, rustVer string) string {
+		var parts []string
+		if edition != "" {
+			parts = append(parts, "edition "+edition)
+		}
+		if rustVer != "" {
+			parts = append(parts, "rust "+rustVer)
+		}
+		return strings.Join(parts, ", ")
+	}
+
+	if m.isWorkspace {
+		ed := m.wsEdition
+		if ed == "" {
+			ed = m.edition
+		}
+		rv := m.wsRustVersion
+		if rv == "" {
+			rv = m.rustVersion
+		}
+		var base string
+		if len(m.members) > 0 {
+			members := m.members
+			extra := ""
+			if len(members) > 6 {
+				extra = fmt.Sprintf(", +%d", len(members)-6)
+				members = members[:6]
+			}
+			base = fmt.Sprintf("rust: cargo workspace [%s%s]", strings.Join(members, ", "), extra)
+		} else {
+			base = "rust: cargo workspace"
+		}
+		if det := formatDetails(ed, rv); det != "" {
+			return fmt.Sprintf("%s (%s)", base, det)
+		}
+		return base
+	}
+
+	name := m.pkgName
+	if name == "" {
+		name = "cargo crate"
+	}
+	if det := formatDetails(m.edition, m.rustVersion); det != "" {
+		return fmt.Sprintf("rust: %s (%s)", name, det)
+	}
+	return fmt.Sprintf("rust: %s", name)
+}
+
+func parseTOMLStringValue(val string) string {
+	val = strings.TrimSpace(val)
+	if len(val) < 2 {
+		return ""
+	}
+	if strings.HasPrefix(val, `"""`) || strings.HasPrefix(val, `'''`) {
+		return ""
+	}
+	q := val[0]
+	if q != '"' && q != '\'' {
+		return ""
+	}
+	for i := 1; i < len(val); i++ {
+		if q == '"' && val[i] == '\\' && i+1 < len(val) {
+			i++
+			continue
+		}
+		if val[i] == q {
+			if strings.TrimSpace(val[i+1:]) != "" {
+				return ""
+			}
+			return strings.TrimSpace(val[1:i])
+		}
+	}
+	return ""
+}
+
+type pyprojectMeta struct {
+	name           string
+	requiresPython string
+	toolPM         string
+}
+
+func probePythonMeta(searchDirs []string) string {
+	raw, _, err := readFirstSmallFile(searchDirs, "pyproject.toml", 32768)
+	if err != nil {
+		return ""
+	}
+	meta := parsePyprojectToml(string(raw))
+
+	pm := ""
+	switch {
+	case fileExistsInDirs(searchDirs, "uv.lock"):
+		pm = "uv"
+	case fileExistsInDirs(searchDirs, "poetry.lock"):
+		pm = "poetry"
+	case fileExistsInDirs(searchDirs, "pdm.lock"):
+		pm = "pdm"
+	case fileExistsInDirs(searchDirs, "Pipfile.lock"):
+		pm = "pipenv"
+	default:
+		pm = meta.toolPM
+	}
+
+	var details []string
+	if pm != "" {
+		details = append(details, pm)
+	}
+	if meta.requiresPython != "" {
+		details = append(details, meta.requiresPython)
+	}
+
+	if meta.name != "" {
+		if len(details) > 0 {
+			return fmt.Sprintf("python: %s (%s)", meta.name, strings.Join(details, ", "))
+		}
+		return fmt.Sprintf("python: %s", meta.name)
+	}
+	if pm != "" {
+		if meta.requiresPython != "" {
+			return fmt.Sprintf("python: %s (%s)", pm, meta.requiresPython)
+		}
+		return fmt.Sprintf("python: %s", pm)
+	}
+	if meta.requiresPython != "" {
+		return fmt.Sprintf("python: pyproject.toml (%s)", meta.requiresPython)
+	}
+	return "python: pyproject.toml"
+}
+
+func parsePyprojectToml(text string) pyprojectMeta {
+	sc := bufio.NewScanner(strings.NewReader(text))
+	var res pyprojectMeta
+	section := ""
+	tripleQuote := ""
+	var poetryName, poetryPython string
+	var hasUV, hasPoetry, hasPDM, hasHatch bool
+
+	for sc.Scan() {
+		rawLine := sc.Text()
+		if tripleQuote != "" {
+			tripleQuote = updateTripleQuoteState(rawLine, tripleQuote, false)
+			continue
+		}
+		trimmed := strings.TrimSpace(stripTOMLComment(rawLine))
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			sec := strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+			section = sec
+			switch {
+			case sec == "tool.uv" || strings.HasPrefix(sec, "tool.uv."):
+				hasUV = true
+			case sec == "tool.poetry" || strings.HasPrefix(sec, "tool.poetry."):
+				hasPoetry = true
+			case sec == "tool.pdm" || strings.HasPrefix(sec, "tool.pdm."):
+				hasPDM = true
+			case sec == "tool.hatch" || strings.HasPrefix(sec, "tool.hatch."):
+				hasHatch = true
+			}
+			continue
+		}
+
+		nextTriple := updateTripleQuoteState(rawLine, "", false)
+
+		if eq := indexUnquotedChar(trimmed, '='); eq > 0 {
+			key := strings.TrimSpace(trimmed[:eq])
+			val := parseTOMLStringValue(strings.TrimSpace(trimmed[eq+1:]))
+			if val != "" {
+				switch section {
+				case "project":
+					switch key {
+					case "name":
+						if res.name == "" {
+							res.name = val
+						}
+					case "requires-python":
+						if res.requiresPython == "" {
+							res.requiresPython = val
+						}
+					}
+				case "tool.poetry":
+					if key == "name" && poetryName == "" {
+						poetryName = val
+					}
+				case "tool.poetry.dependencies":
+					if key == "python" && poetryPython == "" {
+						poetryPython = val
+					}
+				}
+			}
+		}
+
+		if nextTriple != "" {
+			tripleQuote = nextTriple
+		}
+	}
+
+	switch {
+	case hasUV:
+		res.toolPM = "uv"
+	case hasPoetry:
+		res.toolPM = "poetry"
+	case hasPDM:
+		res.toolPM = "pdm"
+	case hasHatch:
+		res.toolPM = "hatch"
+	}
+	if res.name == "" {
+		res.name = poetryName
+	}
+	if res.requiresPython == "" {
+		res.requiresPython = poetryPython
+	}
+	return res
 }
 
 func stripTOMLComment(line string) string {

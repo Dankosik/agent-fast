@@ -44,7 +44,7 @@ Usage:
   install.sh [options]
 
 Options:
-  --version <tag>     Release tag to install (e.g. v0.3.0; env: AGENT_FAST_VERSION).
+  --version <tag>     Release tag to install (e.g. v0.3.1; env: AGENT_FAST_VERSION).
                       Defaults to the latest GitHub release.
   --bin-dir <dir>     Destination directory (default: $HOME/.local/bin; env: AGENT_FAST_BIN_DIR).
   --base-url <url>    Override base directory URL containing <archive> and SHA256SUMS
@@ -59,9 +59,9 @@ Environment:
   GITHUB_TOKEN        Optional GitHub token sent ONLY to api.github.com when resolving latest release
 
 Examples:
-  curl -fsSL https://raw.githubusercontent.com/Dankosik/agent-fast/v0.3.0/install.sh | AGENT_FAST_VERSION=v0.3.0 bash
-  ./install.sh --version v0.3.0 --bin-dir "$HOME/.local/bin"
-  ./install.sh --version v0.3.0 --dry-run
+  curl -fsSL https://raw.githubusercontent.com/Dankosik/agent-fast/v0.3.1/install.sh | AGENT_FAST_VERSION=v0.3.1 bash
+  ./install.sh --version v0.3.1 --bin-dir "$HOME/.local/bin"
+  ./install.sh --version v0.3.1 --dry-run
 EOF
 }
 

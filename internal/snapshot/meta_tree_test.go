@@ -142,7 +142,11 @@ func TestTreeNonDotFirstDotdirCollapseIgnoreAndSymlinks(t *testing.T) {
 		"internal/core/core.go",
 		"src/main.ts",
 		"Cargo.toml",
+		"Cargo.lock",
 		"Makefile",
+		"LICENSE",
+		"CHANGELOG.md",
+		"SECURITY.md",
 		".gitignore",
 		".env",
 		".env.local",
@@ -172,14 +176,14 @@ func TestTreeNonDotFirstDotdirCollapseIgnoreAndSymlinks(t *testing.T) {
 		"  internal/ [core/]",
 		"  linked-rules/ [r1.md]",
 		"  src/ [main.ts]",
-		"Cargo.toml, Makefile, .env.example, .gitignore",
+		"Cargo.toml, Makefile, .env.example",
 		"  dotdirs: .github/, .agents/, .claude/, .codex/, +1",
 	} {
 		if !strings.Contains(rendered, want) {
 			t.Errorf("tree missing %q:\n%s", want, rendered)
 		}
 	}
-	for _, forbid := range []string{".artifacts", ".sqlx", ".tmp", ".mise", ".env,", ".env.local", ".tsbuildinfo", "..repo-backup", "..wip.patch", ".eslintcache", "README.md", "AGENTS.md"} {
+	for _, forbid := range []string{".artifacts", ".sqlx", ".tmp", ".mise", ".env,", ".env.local", ".tsbuildinfo", "..repo-backup", "..wip.patch", ".eslintcache", "README.md", "AGENTS.md", "Cargo.lock", "LICENSE", "CHANGELOG.md", "SECURITY.md", ".gitignore"} {
 		if strings.Contains(rendered, forbid) {
 			t.Errorf("tree should filter %q:\n%s", forbid, rendered)
 		}
@@ -556,6 +560,102 @@ func TestNonGitWorkspaceManifestGuardSymlinkGitAndBracketTrim(t *testing.T) {
 	}
 	if strings.Count(lines[1], "[") != strings.Count(lines[1], "]") {
 		t.Fatalf("formatWrappedSection left unclosed bracket: %q", lines[1])
+	}
+}
+
+func TestRustAndPythonMetadataEnrichment(t *testing.T) {
+	// 1. Single-crate Cargo.toml with name, edition, rust-version, and multiline description trap.
+	cargoSingle := `
+[package]
+name = "targetwarden"
+version = "0.1.1"
+edition = "2024"
+rust-version = "1.85"
+description = """
+[workspace]
+members = ["fake"]
+"""
+`
+	if got := formatCargoMeta(parseCargoToml(cargoSingle)); got != "rust: targetwarden (edition 2024, rust 1.85)" {
+		t.Fatalf("single crate formatCargoMeta() = %q", got)
+	}
+
+	// 2. Single-crate with inherited/inline-table edition must not leak TOML syntax.
+	cargoInherited := `
+[package]
+name = 'solo_bin' # inline comment
+edition.workspace = true
+rust-version = { workspace = true }
+`
+	if got := formatCargoMeta(parseCargoToml(cargoInherited)); got != "rust: solo_bin" {
+		t.Fatalf("inherited crate formatCargoMeta() = %q", got)
+	}
+
+	// 3. Workspace with [workspace.package] edition & rust-version.
+	cargoWS := `
+[workspace]
+members = ["crates/api", "crates/core"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.86"
+`
+	if got := formatCargoMeta(parseCargoToml(cargoWS)); got != "rust: cargo workspace [crates/api, crates/core] (edition 2024, rust 1.86)" {
+		t.Fatalf("workspace formatCargoMeta() = %q", got)
+	}
+
+	// 4. Minimal Cargo.toml falls back to "rust: cargo crate".
+	if got := formatCargoMeta(parseCargoToml("[package]\nversion = \"0.1.0\"\n")); got != "rust: cargo crate" {
+		t.Fatalf("minimal Cargo.toml formatCargoMeta() = %q", got)
+	}
+
+	// 5. Python pyproject.toml cases: uv lockfile, poetry fallback, hatch+uv priority, minimal fallback.
+	pyCases := []struct {
+		name  string
+		files map[string]string
+		want  string
+	}{
+		{
+			name: "uv lockfile with PEP 621",
+			files: map[string]string{
+				"pyproject.toml": "[project]\nname = \"evalkit\"\nrequires-python = \">=3.12\"\n",
+				"uv.lock":        "version = 1\n",
+			},
+			want: "python: evalkit (uv, >=3.12)",
+		},
+		{
+			name: "poetry legacy sections",
+			files: map[string]string{
+				"pyproject.toml": "[tool.poetry]\nname = \"billing-svc\"\n\n[tool.poetry.dependencies]\npython = \"^3.11\"\n",
+				"poetry.lock":    "",
+			},
+			want: "python: billing-svc (poetry, ^3.11)",
+		},
+		{
+			name: "uv section wins over earlier hatch build backend",
+			files: map[string]string{
+				"pyproject.toml": "[tool.hatch.build.targets.wheel]\npackages = [\"src/app\"]\n\n[project]\nname = \"app\"\nrequires-python = \">=3.13\"\n\n[tool.uv]\ndev-dependencies = []\n",
+			},
+			want: "python: app (uv, >=3.13)",
+		},
+		{
+			name: "minimal pyproject fallback",
+			files: map[string]string{
+				"pyproject.toml": "[build-system]\nrequires = [\"setuptools\"]\n",
+			},
+			want: "python: pyproject.toml",
+		},
+	}
+	for _, tc := range pyCases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := t.TempDir()
+			for name, body := range tc.files {
+				writeTestFile(t, filepath.Join(d, name), body)
+			}
+			if got := probePythonMeta([]string{d}); got != tc.want {
+				t.Fatalf("probePythonMeta() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

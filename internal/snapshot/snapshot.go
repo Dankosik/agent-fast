@@ -283,14 +283,19 @@ func assembleSnapshot(
 		treeBudget -= 1 + len(alsoLine)
 	}
 
+	treeRes = dedupeTreeWithMeta(treeRes, metaDocs)
+
 	treeSection := ""
 	if treeBudget > 0 {
 		treeSection = formatTree(treeRes, treeBudget, opts.Compact)
 	}
 
-	// If tree used less than its budget and alsoLine was trimmed, try expanding alsoLine.
-	if len(alsoItems) > 0 && treeSection != "" {
-		actualLeft := maxBytes - used - (1 + len(treeSection)) - 1
+	// If tree used less than its budget (or became empty) and alsoLine was trimmed, try expanding alsoLine.
+	if len(alsoItems) > 0 {
+		actualLeft := maxBytes - used - 1
+		if treeSection != "" {
+			actualLeft -= 1 + len(treeSection)
+		}
 		alsoCap := 140
 		if opts.Compact {
 			alsoCap = 80

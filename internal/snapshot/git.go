@@ -123,7 +123,7 @@ func probeGit(ctx context.Context, dir string, meta *gitMeta, hasCodeGraphDB boo
 		go func() {
 			defer wg.Done()
 			if needCommits {
-				logOut, _ = runGit(ctx, dir, "log", "-n", "2", "--format=%h %ct %s")
+				logOut, _ = runGit(ctx, dir, "log", "-n", "6", "--format=%h%x1f%ct%x1f%p%x1f%s")
 			} else {
 				logOut, _ = runGit(ctx, dir, "log", "-n", "1", "--format=%h %ct")
 			}
@@ -187,28 +187,55 @@ func probeGit(ctx context.Context, dir string, meta *gitMeta, hasCodeGraphDB boo
 		}
 	}
 
-	if logTrimmed := strings.TrimSpace(logOut); logTrimmed != "" {
-		for idx, line := range strings.Split(logTrimmed, "\n") {
-			line = strings.TrimSpace(line)
-			if line == "" {
+	if logTrimmed := strings.TrimRight(logOut, "\r\n"); logTrimmed != "" {
+		var rawCommits []commitEntry
+		var filteredCommits []commitEntry
+		gotHead := false
+		for _, rawLine := range strings.Split(logTrimmed, "\n") {
+			line := strings.TrimRight(rawLine, "\r")
+			if strings.TrimSpace(line) == "" {
 				continue
 			}
-			parts := strings.SplitN(line, " ", 3)
-			if len(parts) < 2 {
+			if !needCommits {
+				fields := strings.Fields(line)
+				if len(fields) < 2 {
+					continue
+				}
+				if !gotHead {
+					res.headSHA = fields[0]
+					res.headCommitTime, _ = strconv.ParseInt(fields[1], 10, 64)
+					gotHead = true
+				}
 				continue
 			}
-			sha := parts[0]
-			ts, _ := strconv.ParseInt(parts[1], 10, 64)
-			if idx == 0 {
+
+			parts := strings.SplitN(line, "\x1f", 4)
+			if len(parts) < 4 {
+				continue
+			}
+			sha := strings.TrimSpace(parts[0])
+			ts, _ := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
+			parents := strings.TrimSpace(parts[2])
+			subject := strings.TrimSpace(parts[3])
+			if !gotHead {
 				res.headSHA = sha
 				res.headCommitTime = ts
+				gotHead = true
 			}
-			if needCommits && len(parts) == 3 {
-				res.commits = append(res.commits, commitEntry{
-					sha:     sha,
-					subject: strings.TrimSpace(parts[2]),
-				})
+
+			entry := commitEntry{sha: sha, subject: subject}
+			if len(rawCommits) < 2 {
+				rawCommits = append(rawCommits, entry)
 			}
+			isMerge := strings.Contains(parents, " ")
+			if !(isMerge && isBoilerplateMergeSubject(subject)) && len(filteredCommits) < 2 {
+				filteredCommits = append(filteredCommits, entry)
+			}
+		}
+		if len(filteredCommits) > 0 {
+			res.commits = filteredCommits
+		} else {
+			res.commits = rawCommits
 		}
 	}
 
@@ -273,6 +300,22 @@ func formatDirtyEntry(line string) string {
 		return path
 	}
 	return xy + " " + path
+}
+
+func isBoilerplateMergeSubject(subject string) bool {
+	for _, pref := range []string{
+		"Merge pull request #",
+		"Merge branch '",
+		`Merge branch "`,
+		"Merge remote-tracking branch '",
+		"Merge tag '",
+		"Auto-merge ",
+	} {
+		if strings.HasPrefix(subject, pref) {
+			return true
+		}
+	}
+	return false
 }
 
 func parseDiffShortstat(raw string) (files, ins, del int) {

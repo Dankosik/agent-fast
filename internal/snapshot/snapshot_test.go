@@ -60,6 +60,10 @@ func TestBuildWorkspaceSnapshot(t *testing.T) {
 	writeTestFile(t, filepath.Join(dir, "docs", "arch.md"), "# Arch\n")
 	writeTestFile(t, filepath.Join(dir, "plans", "v2.md"), "# Plan\n")
 	writeTestFile(t, filepath.Join(dir, ".agents", "skills", "demo", "SKILL.md"), "# Skill\n")
+	writeTestFile(t, filepath.Join(dir, "Dockerfile"), "FROM scratch\n")
+	writeTestFile(t, filepath.Join(dir, "LICENSE"), "MIT\n")
+	writeTestFile(t, filepath.Join(dir, "Cargo.lock"), "# lock\n")
+	writeTestFile(t, filepath.Join(dir, ".gitignore"), "target/\n")
 
 	runGitTest(t, dir, "init", "-b", "main")
 	runGitTest(t, dir, "add", "go.mod", "README.md")
@@ -89,7 +93,7 @@ func TestBuildWorkspaceSnapshot(t *testing.T) {
 		"tools: mise.toml, justfile, Makefile (build, test), ci (2 workflows)",
 		"docs: README.md, AGENTS.md, docs/ (1), plans/ (1), .agents/skills/ (1)",
 		"cmd/ [app/]",
-		"Cargo.toml, Makefile, go.mod, justfile, mise.toml",
+		"  Dockerfile",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("snapshot missing %q:\n%s", want, out)
@@ -97,11 +101,16 @@ func TestBuildWorkspaceSnapshot(t *testing.T) {
 	}
 	if treeIdx := strings.Index(out, "\ntree:\n"); treeIdx >= 0 {
 		treePart := out[treeIdx:]
-		if strings.Contains(treePart, "node_modules") {
-			t.Errorf("tree section should ignore node_modules:\n%s", out)
-		}
-		if strings.Contains(treePart, "README.md") || strings.Contains(treePart, "AGENTS.md") {
-			t.Errorf("tree root files should not duplicate README.md/AGENTS.md from docs:\n%s", out)
+		for _, dup := range []string{
+			"node_modules", "README.md", "AGENTS.md",
+			"Cargo.toml", "Cargo.lock", "Makefile", "go.mod", "justfile", "mise.toml",
+			"package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml",
+			"LICENSE", ".gitignore",
+			"docs/", "plans/", ".github/", ".agents/",
+		} {
+			if strings.Contains(treePart, dup) {
+				t.Errorf("tree section should omit boilerplate or already-surfaced %q:\n%s", dup, out)
+			}
 		}
 	} else {
 		t.Errorf("expected tree section:\n%s", out)
@@ -393,5 +402,76 @@ func TestTrimListLineClosesDelimiters(t *testing.T) {
 	tightMeta := formatMetaDocs("codegraph: none", []string{"go: subdirs [common/, api/]"}, "tools: Makefile (print-version, all)", "docs: README.md, docs/ (5)", 85)
 	if strings.Contains(tightMeta, "Makefil...") || strings.Contains(tightMeta, "REA...") {
 		t.Fatalf("formatMetaDocs emitted chopped first-token garbage:\n%s", tightMeta)
+	}
+}
+
+func TestTreeDeduplicationEdgeCases(t *testing.T) {
+	// 1. .github/ and .agents/ with extra non-CI/non-skills children are preserved in tree:.
+	repo := t.TempDir()
+	writeTestFile(t, filepath.Join(repo, "src", "lib.rs"), "pub fn x() {}\n")
+	writeTestFile(t, filepath.Join(repo, "Cargo.toml"), "[package]\nname = \"demo\"\nedition = \"2024\"\n")
+	writeTestFile(t, filepath.Join(repo, ".github", "workflows", "ci.yml"), "name: ci\n")
+	writeTestFile(t, filepath.Join(repo, ".github", "CODEOWNERS"), "* @team\n")
+	writeTestFile(t, filepath.Join(repo, ".agents", "skills", "s1", "SKILL.md"), "# s\n")
+	writeTestFile(t, filepath.Join(repo, ".agents", "rules", "r1.md"), "# r\n")
+	writeTestFile(t, filepath.Join(repo, "docs", "arch.md"), "# arch\n")
+	writeTestFile(t, filepath.Join(repo, "specs", "s1.md"), "# spec\n")
+
+	out := Build(context.Background(), repo, DefaultOptions())
+	treeIdx := strings.Index(out, "\ntree:\n")
+	if treeIdx < 0 {
+		t.Fatalf("expected tree section:\n%s", out)
+	}
+	treePart := out[treeIdx:]
+	for _, want := range []string{"rust: demo (edition 2024)", "docs: docs/ (1), specs/ (1), .agents/skills/ (1)"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("snapshot missing %q:\n%s", want, out)
+		}
+	}
+	for _, wantTree := range []string{".github/ [workflows/, CODEOWNERS]", ".agents/ [rules/, skills/]", "src/ [lib.rs]"} {
+		if !strings.Contains(treePart, wantTree) {
+			t.Errorf("tree should preserve multi-child dotdir or code dir %q:\n%s", wantTree, out)
+		}
+	}
+	for _, forbidTree := range []string{"docs/", "specs/", "Cargo.toml"} {
+		if strings.Contains(treePart, forbidTree) {
+			t.Errorf("tree should deduplicate surfaced %q:\n%s", forbidTree, out)
+		}
+	}
+
+	// 2. Pure-docs repository preserves docs/ in tree: when dropping it would leave tree: empty.
+	docsOnly := t.TempDir()
+	writeTestFile(t, filepath.Join(docsOnly, "README.md"), "# Handbook\n")
+	writeTestFile(t, filepath.Join(docsOnly, "docs", "onboarding.md"), "# Hi\n")
+	writeTestFile(t, filepath.Join(docsOnly, "docs", "runbook.md"), "# Ops\n")
+
+	docsOut := Build(context.Background(), docsOnly, DefaultOptions())
+	if !strings.Contains(docsOut, "docs: README.md, docs/ (2)") {
+		t.Fatalf("expected docs: line in pure-docs repo:\n%s", docsOut)
+	}
+	if !strings.Contains(docsOut, "tree:\n  docs/ [onboarding.md, runbook.md]") {
+		t.Fatalf("pure-docs repo should retain docs/ in tree: instead of dropping tree:\n%s", docsOut)
+	}
+
+	// 3. When metaDocs omitted a tool/doc item (e.g. tight budget truncation), tree keeps it.
+	rawTree := treeInfo{
+		dirs: []treeDirEntry{
+			{name: "src", children: []string{"main.go"}},
+			{name: "docs", children: []string{"guide.md"}},
+			{name: "specs", children: []string{"v1.md"}},
+		},
+		files: []string{"Makefile", "go.mod", "install.sh"},
+	}
+	deduped := dedupeTreeWithMeta(rawTree, "go: example.com/x\ndocs: docs/ (1)...")
+	rendered := formatTree(deduped, 600, false)
+	for _, want := range []string{"  src/ [main.go]", "  specs/ [v1.md]", "Makefile, install.sh"} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("tree should keep items absent from metaDocs (%q):\n%s", want, rendered)
+		}
+	}
+	for _, forbid := range []string{"  docs/", "go.mod"} {
+		if strings.Contains(rendered, forbid) {
+			t.Errorf("tree should drop items present in metaDocs (%q):\n%s", forbid, rendered)
+		}
 	}
 }

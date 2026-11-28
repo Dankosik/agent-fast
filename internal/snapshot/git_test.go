@@ -170,7 +170,7 @@ func TestSubpathAndGitRootFallback(t *testing.T) {
 		wantHeader,
 		"codegraph: ready\n",
 		"rust: cargo workspace [crates/core]",
-		"node: pnpm (workspace) | scripts: build, dev",
+		"node: pnpm (workspace: packages/*) | scripts: build, dev",
 		"tools: mise.toml",
 		"docs: README.md, docs/ (1)",
 	} {

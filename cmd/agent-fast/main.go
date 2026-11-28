@@ -20,7 +20,7 @@ import (
 )
 
 // Version is set at build time via -ldflags "-X main.Version=vX.Y.Z".
-var Version = "0.4.0-dev"
+var Version = "0.5.0-dev"
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -64,8 +64,8 @@ func printUsage() {
 	fmt.Print(`agent-fast — Fast cross-agent SessionStart/SubagentStart snapshot + minimal batch MCP for Antigravity
 
 Usage:
-  agent-fast snapshot [--agent auto|agy|claude|codex|cursor|gemini|opencode|qwen|plain] [--cwd dir] [--max-bytes 1500] [--compact] [--post-compact] [--no-tree] [--skip-agent-types list]
-      Run as a SessionStart/SubagentStart hook (reads stdin JSON non-blockingly, always fails open).
+  agent-fast snapshot [--agent auto|agy|claude|codex|cursor|gemini|opencode|qwen|plain] [--cwd dir] [--max-bytes 1500] [--compact] [--post-compact] [--no-tree] [--export-env] [--skip-agent-types list]
+      Run as a SessionStart/SubagentStart/PostCompact/CwdChanged hook (reads stdin JSON non-blockingly, always fails open).
 
   agent-fast mcp [--tools batch_search,apply_edits] [--schema-compat standard|minimal]
       Start the zero-dependency Stdio MCP server (<=8.8KB inline cap).
@@ -76,7 +76,7 @@ Usage:
   agent-fast edit [--cwd dir] [--dry-run] [--best-effort] [--verify cmd]
       Apply atomic/bestEffort multi-file JSON edits read from stdin.
 
-  agent-fast hook-config [--agent agy|claude|codex|cursor|gemini|opencode|qwen] [--bin path] [--subagent]
+  agent-fast hook-config [--agent agy|claude|codex|cursor|gemini|opencode|qwen] [--bin path] [--subagent] [--export-env] [--cwd-changed]
       Print a ready-to-merge hook JSON snippet (or zero-dep ESM plugin for opencode).
 
   agent-fast doctor [--cwd dir]
@@ -107,11 +107,12 @@ func runSnapshot(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	compactFlag := fs.Bool("compact", false, "Emit compact subagent snapshot (default 500 B, 1-level tree)")
 	postCompactFlag := fs.Bool("post-compact", false, "Emit post-compaction refresh snapshot (prioritizes live git/handoff state, 1-level tree)")
 	noTreeFlag := fs.Bool("no-tree", false, "Omit tree: section for ultra-minimal state and tooling snapshots")
+	exportEnvFlag := fs.Bool("export-env", false, "Export zero-token shell env defaults (CLAUDE_ENV_FILE on Claude Code, env map on Cursor)")
 	skipAgentTypesRaw := fs.String("skip-agent-types", "", "Comma-separated SubagentStart agent_type names to skip")
 	if err := fs.Parse(args); err != nil {
 		// Fail open for hook safety unless explicitly asking for help.
 		if errors.Is(err, flag.ErrHelp) {
-			fmt.Fprintln(stderr, "Usage: agent-fast snapshot [--agent auto|agy|claude|codex|cursor|gemini|opencode|qwen|plain] [--cwd dir] [--max-bytes 1500] [--compact] [--post-compact] [--no-tree] [--skip-agent-types list]")
+			fmt.Fprintln(stderr, "Usage: agent-fast snapshot [--agent auto|agy|claude|codex|cursor|gemini|opencode|qwen|plain] [--cwd dir] [--max-bytes 1500] [--compact] [--post-compact] [--no-tree] [--export-env] [--skip-agent-types list]")
 			return 0
 		}
 		fmt.Fprint(stdout, "{}\n")
@@ -136,6 +137,7 @@ func runSnapshot(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	opts.Compact = *compactFlag
 	opts.PostCompact = *postCompactFlag
 	opts.NoTree = *noTreeFlag
+	opts.ExportEnv = *exportEnvFlag
 	if rawSkip := strings.TrimSpace(*skipAgentTypesRaw); rawSkip != "" {
 		for _, tok := range strings.Split(rawSkip, ",") {
 			if t := strings.TrimSpace(tok); t != "" {
@@ -147,9 +149,12 @@ func runSnapshot(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		opts.MaxBytes = *maxBytes
 	}
 
+	procCwd, _ := os.Getwd()
+	opts.ProcessCwd = procCwd
+
 	fallbackCwd := strings.TrimSpace(*cwdFlag)
 	if fallbackCwd == "" && (stdin == nil || agentFmt == snapshot.AgentPlain) {
-		fallbackCwd, _ = os.Getwd()
+		fallbackCwd = procCwd
 	}
 
 	out := snapshot.RunHook(context.Background(), stdin, agentFmt, fallbackCwd, opts)

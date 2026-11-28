@@ -21,13 +21,15 @@ func TestRunDoctorHealthyAndWarnings(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Clean healthy configuration across Claude + Codex + OpenCode -> exit 0, 0 warnings.
+	// 1. Clean healthy configuration across Claude (+ PostCompact/CwdChanged) + Codex + OpenCode -> exit 0, 0 warnings.
 	writeFile(t, filepath.Join(home, ".claude", "settings.json"), fmt.Sprintf(`{
   "hooks": {
     "SessionStart": [{"matcher": "startup|clear|compact", "hooks": [{"type": "command", "command": %q}]}],
-    "SubagentStart": [{"matcher": "", "hooks": [{"type": "command", "command": %q}]}]
+    "SubagentStart": [{"matcher": "", "hooks": [{"type": "command", "command": %q}]}],
+    "PostCompact": [{"matcher": "", "hooks": [{"type": "command", "command": %q}]}],
+    "CwdChanged": [{"matcher": "", "hooks": [{"type": "command", "command": %q}]}]
   }
-}`, fmt.Sprintf("%q snapshot --agent claude", fakeBin), fmt.Sprintf("%q snapshot --agent claude --compact", fakeBin)))
+}`, fmt.Sprintf("%q snapshot --agent claude", fakeBin), fmt.Sprintf("%q snapshot --agent claude --compact", fakeBin), fmt.Sprintf("%q snapshot --agent claude", fakeBin), fmt.Sprintf("%q snapshot --agent claude", fakeBin)))
 	writeFile(t, filepath.Join(home, ".codex", "hooks.json"), fmt.Sprintf(`{
   "hooks": {
     "SessionStart": [{"matcher": "startup|clear|compact", "hooks": [{"type": "command", "command": %q}]}]
@@ -40,7 +42,7 @@ func TestRunDoctorHealthyAndWarnings(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("expected healthy doctor exit 0, got %d:\n%s\nerr=%s", code, out.String(), errBuf.String())
 	}
-	for _, want := range []string{"determinism: ok", "Claude Code  : ok", "Codex CLI    : ok", "OpenCode     : ok", "Summary: OK (3 configured agent(s), 0 warnings)"} {
+	for _, want := range []string{"determinism: ok", "post-compact:", "Claude Code  : ok", "Codex CLI    : ok", "OpenCode     : ok", "Summary: OK (3 configured agent(s), 0 warnings)"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("doctor output missing %q:\n%s", want, out.String())
 		}
@@ -49,6 +51,7 @@ func TestRunDoctorHealthyAndWarnings(t *testing.T) {
 	// 2. Inject real failure modes:
 	//    - Duplicate Claude SessionStart (project + user) with empty matcher firing on resume
 	//    - Codex SubagentStart (cache bust)
+	//    - Cursor subagentStart (permission gate mismatch)
 	//    - Disabled Antigravity hook + missing binary
 	writeFile(t, filepath.Join(repo, ".claude", "settings.json"), fmt.Sprintf(`{
   "hooks": {
@@ -61,6 +64,13 @@ func TestRunDoctorHealthyAndWarnings(t *testing.T) {
     "SubagentStart": [{"matcher": "", "hooks": [{"type": "command", "command": %q}]}]
   }
 }`, fmt.Sprintf("%q snapshot --agent codex", fakeBin), fmt.Sprintf("%q snapshot --agent codex --compact", fakeBin)))
+	writeFile(t, filepath.Join(home, ".cursor", "hooks.json"), fmt.Sprintf(`{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [{"command": %q}],
+    "subagentStart": [{"command": %q}]
+  }
+}`, fmt.Sprintf("%q snapshot --agent cursor", fakeBin), fmt.Sprintf("%q snapshot --agent cursor --compact", fakeBin)))
 	writeFile(t, filepath.Join(home, ".gemini", "config", "plugins", "agent-fast", "hooks.json"), `{
   "agent-fast-snapshot": {
     "enabled": false,
@@ -78,6 +88,7 @@ func TestRunDoctorHealthyAndWarnings(t *testing.T) {
 		"fires on resume",
 		"duplicate SessionStart hooks",
 		"bust Codex ~40K sibling prefix cache",
+		"is a permission gate (allow/deny), not context injection",
 		"enabled: false",
 		"configured binary not found: /nonexistent/agent-fast",
 	} {

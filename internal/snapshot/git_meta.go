@@ -38,9 +38,11 @@ type gitMeta struct {
 	isUnborn      bool
 	baseRef       string
 	defaultBranch string
-	opState       string
-	stashCount    int
-	hasJJ         bool
+	opState          string
+	stashCount       int
+	hasJJ            bool
+	uninitSubmodules int
+	hasLFS           bool
 }
 
 func (m *gitMeta) isOnDefaultBranch() bool {
@@ -137,7 +139,92 @@ func inspectGitMeta(absDir string) *gitMeta {
 	}
 	meta.opState = detectGitOpState(meta.gitDir)
 	meta.stashCount = countGitStashes(meta.commonGitDir)
+	meta.uninitSubmodules = countUninitializedSubmodules(meta.gitRoot)
+	meta.hasLFS = hasGitLFS(meta.gitRoot)
 	return meta
+}
+
+func countUninitializedSubmodules(gitRoot string) int {
+	if gitRoot == "" {
+		return 0
+	}
+	raw, err := readSmallFile(filepath.Join(gitRoot, ".gitmodules"), 32768)
+	if err != nil {
+		return 0
+	}
+	absRoot, err := filepath.Abs(gitRoot)
+	if err != nil {
+		return 0
+	}
+	absRoot = filepath.Clean(absRoot)
+	prefix := absRoot + string(filepath.Separator)
+
+	sc := bufio.NewScanner(bytes.NewReader(raw))
+	inSubmodule := false
+	seen := make(map[string]struct{})
+	uninit := 0
+	checked := 0
+	const maxCheck = 32
+
+	for sc.Scan() {
+		if checked >= maxCheck {
+			break
+		}
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || line[0] == '#' || line[0] == ';' {
+			continue
+		}
+		if line[0] == '[' && strings.HasSuffix(line, "]") {
+			inSubmodule = strings.HasPrefix(strings.ToLower(line), "[submodule ")
+			continue
+		}
+		if !inSubmodule {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok || !strings.EqualFold(strings.TrimSpace(k), "path") {
+			continue
+		}
+		subPath := strings.TrimSpace(v)
+		subPath = strings.Trim(subPath, `"'`)
+		if subPath == "" || filepath.IsAbs(subPath) || strings.Contains(subPath, "\x00") {
+			continue
+		}
+		full := filepath.Clean(filepath.Join(absRoot, filepath.FromSlash(subPath)))
+		if !strings.HasPrefix(full, prefix) {
+			continue
+		}
+		if _, dup := seen[full]; dup {
+			continue
+		}
+		seen[full] = struct{}{}
+		checked++
+		if _, err := os.Lstat(filepath.Join(full, ".git")); err != nil {
+			uninit++
+		}
+	}
+	return uninit
+}
+
+func hasGitLFS(gitRoot string) bool {
+	if gitRoot == "" {
+		return false
+	}
+	raw, err := readSmallFile(filepath.Join(gitRoot, ".gitattributes"), 32768)
+	if err != nil {
+		return false
+	}
+	sc := bufio.NewScanner(bytes.NewReader(raw))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || line[0] == '#' {
+			continue
+		}
+		if strings.Contains(line, "filter=lfs") {
+			return true
+		}
+	}
+	return false
 }
 
 func hasJujutsuDir(dir string) bool {

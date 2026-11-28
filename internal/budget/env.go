@@ -47,6 +47,19 @@ func EnrichedEnviron() []string {
 	return mergeEnrichedEnviron(os.Environ(), enrichedPathVal, enrichedEnvDefaults)
 }
 
+// FallbackToolEnv returns a fresh copy of any isolated-$HOME fallback env
+// defaults (such as CARGO_HOME / RUSTUP_HOME pointing to the OS account's
+// existing directories when $HOME differs and lacks them).
+func FallbackToolEnv() [][2]string {
+	initEnrichedEnv()
+	if len(enrichedEnvDefaults) == 0 {
+		return nil
+	}
+	out := make([][2]string, len(enrichedEnvDefaults))
+	copy(out, enrichedEnvDefaults)
+	return out
+}
+
 // LookPathEnriched resolves an executable name against EnrichedPATH() without
 // mutating the process environment.
 func LookPathEnriched(bin string) (string, error) {

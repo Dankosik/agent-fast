@@ -35,7 +35,9 @@ func runHookConfig(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	agentRaw := fs.String("agent", "claude", "Target agent: agy|claude|codex|cursor|gemini|opencode|qwen")
 	binFlag := fs.String("bin", "", "Path to agent-fast binary (default: current executable)")
-	subagentOnly := fs.Bool("subagent", false, "Emit SubagentStart/subagentStart compact hook only (claude, cursor, qwen)")
+	subagentOnly := fs.Bool("subagent", false, "Emit SubagentStart compact hook only (claude, qwen)")
+	exportEnv := fs.Bool("export-env", false, "Enable zero-token shell env export (claude CLAUDE_ENV_FILE, cursor env, opencode shell.env)")
+	cwdChanged := fs.Bool("cwd-changed", false, "Include CwdChanged repo/worktree switch hook (claude only)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -50,10 +52,18 @@ func runHookConfig(args []string, stdout, stderr io.Writer) int {
 	}
 	binPath := resolveBinaryPath(*binFlag)
 
+	if *cwdChanged && agentFmt != snapshot.AgentClaude {
+		fmt.Fprintf(stderr, "Error: --cwd-changed is only supported for claude\n")
+		return 2
+	}
+
 	if *subagentOnly {
 		switch agentFmt {
 		case snapshot.AgentCodex:
 			fmt.Fprintf(stderr, "Error: --subagent is intentionally unsupported for codex (Codex subagents share a ~40K sibling-to-sibling prefix cache across parallel/sequential spawns; use SessionStart only)\n")
+			return 2
+		case snapshot.AgentCursor:
+			fmt.Fprintf(stderr, "Error: --subagent is unsupported for cursor (Cursor subagentStart is a permission gate accepting allow/deny, not additional_context; use sessionStart only)\n")
 			return 2
 		case snapshot.AgentAgy:
 			fmt.Fprintf(stderr, "Error: --subagent is not used for agy (Antigravity uses SessionStart)\n")
@@ -68,8 +78,13 @@ func runHookConfig(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if agentFmt == snapshot.AgentOpenCode {
-		fmt.Fprint(stdout, renderOpenCodePlugin(binPath))
+		fmt.Fprint(stdout, renderOpenCodePluginWithOpts(binPath, *exportEnv))
 		return 0
+	}
+
+	envFlag := ""
+	if *exportEnv {
+		envFlag = " --export-env"
 	}
 
 	var snippet any
@@ -109,11 +124,25 @@ func runHookConfig(args []string, stdout, stderr io.Writer) int {
 					"hooks": []map[string]any{
 						{
 							"type":    "command",
-							"command": fmt.Sprintf("%q snapshot --agent claude", binPath),
+							"command": fmt.Sprintf("%q snapshot --agent claude%s", binPath, envFlag),
 							"timeout": 3,
 						},
 					},
 				},
+			}
+			if *cwdChanged {
+				hooksMap["CwdChanged"] = []map[string]any{
+					{
+						"matcher": "",
+						"hooks": []map[string]any{
+							{
+								"type":    "command",
+								"command": fmt.Sprintf("%q snapshot --agent claude%s", binPath, envFlag),
+								"timeout": 3,
+							},
+						},
+					},
+				}
 			}
 		}
 		snippet = map[string]any{
@@ -142,23 +171,18 @@ func runHookConfig(args []string, stdout, stderr io.Writer) int {
 			},
 		}
 	case snapshot.AgentCursor:
-		hooksMap := map[string]any{
-			"subagentStart": []map[string]any{
-				{
-					"command": fmt.Sprintf("%q snapshot --agent cursor --compact", binPath),
-				},
-			},
-		}
-		if !*subagentOnly {
-			hooksMap["sessionStart"] = []map[string]any{
-				{
-					"command": fmt.Sprintf("%q snapshot --agent cursor", binPath),
-				},
-			}
-		}
+		// Cursor sessionStart accepts additional_context (and optional env map);
+		// subagentStart is intentionally omitted because Cursor treats it as a
+		// permission gate (allow/deny) rather than a context-injection hook.
 		snippet = map[string]any{
 			"version": 1,
-			"hooks":   hooksMap,
+			"hooks": map[string]any{
+				"sessionStart": []map[string]any{
+					{
+						"command": fmt.Sprintf("%q snapshot --agent cursor%s", binPath, envFlag),
+					},
+				},
+			},
 		}
 	case snapshot.AgentGemini:
 		// Gemini CLI ~/.gemini/settings.json SessionStart hook schema uses timeout in milliseconds
@@ -220,7 +244,99 @@ func runHookConfig(args []string, stdout, stderr io.Writer) int {
 }
 
 func renderOpenCodePlugin(binPath string) string {
+	return renderOpenCodePluginWithOpts(binPath, false)
+}
+
+func renderOpenCodePluginWithOpts(binPath string, exportEnv bool) string {
 	binLiteral, _ := json.Marshal(binPath)
+	envImports := ""
+	envHelper := ""
+	v2ShellHook := ""
+	v1ShellHook := ""
+	if exportEnv {
+		envImports = `import { existsSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+`
+		envHelper = `
+function applyExportEnv(env, dir) {
+  if (!env || typeof env !== "object") return;
+  const sep = path.delimiter;
+  const current = String(env.PATH || process.env.PATH || "")
+    .split(sep)
+    .filter(Boolean);
+  const seen = new Set(current.map((p) => path.resolve(p)));
+  const home = os.homedir();
+  const extra = [];
+  if (home) {
+    extra.push(
+      path.join(home, ".local", "bin"),
+      path.join(home, ".cargo", "bin"),
+      path.join(home, ".local", "share", "mise", "shims"),
+      path.join(home, "go", "bin")
+    );
+  }
+  extra.push("/opt/homebrew/bin", "/usr/local/bin");
+
+  let venvDir = "";
+  let venvBin = "";
+  if (dir) {
+    for (const name of [".venv", "venv"]) {
+      const cand = path.join(dir, name);
+      const bin = path.join(cand, process.platform === "win32" ? "Scripts" : "bin");
+      if (existsSync(bin)) {
+        venvDir = cand;
+        venvBin = bin;
+        break;
+      }
+    }
+  }
+
+  const next = [];
+  if (venvBin) {
+    const resolved = path.resolve(venvBin);
+    next.push(venvBin);
+    seen.add(resolved);
+  }
+  for (const p of current) {
+    if (venvBin && path.resolve(p) === path.resolve(venvBin)) continue;
+    next.push(p);
+  }
+  for (const cand of extra) {
+    const resolved = path.resolve(cand);
+    if (seen.has(resolved)) continue;
+    if (existsSync(cand)) {
+      seen.add(resolved);
+      next.push(cand);
+    }
+  }
+  const merged = next.join(sep);
+  if (merged) env.PATH = merged;
+  if (venvDir && !env.VIRTUAL_ENV && !process.env.VIRTUAL_ENV) env.VIRTUAL_ENV = venvDir;
+  if (!env.GIT_PAGER && !process.env.GIT_PAGER) env.GIT_PAGER = "cat";
+  if (!env.PAGER && !process.env.PAGER) env.PAGER = "cat";
+  if (!env.NO_COLOR && !process.env.NO_COLOR) env.NO_COLOR = "1";
+}
+`
+		v2ShellHook = `
+    try {
+      if (ctx?.shell?.hook) {
+        await ctx.shell.hook("create.before", async (event) => {
+          if (!event?.env) return;
+          const dir = event?.cwd || (await resolveSessionDir(event?.sessionID));
+          applyExportEnv(event.env, dir);
+        });
+      }
+    } catch {
+      // Fail open on OpenCode versions without shell.hook("create.before").
+    }
+`
+		v1ShellHook = `
+      "shell.env": async (hookInput, output) => {
+        if (!output || !output.env) return;
+        applyExportEnv(output.env, hookInput?.cwd || baseDir);
+      },`
+	}
 	return fmt.Sprintf(`// agent-fast-snapshot.js — Drop into ~/.config/opencode/plugins/
 // Zero-dependency OpenCode v1/v2 plugin (.js — required by OpenCode v2.2.7+
 // plugin directory discovery, which scans .ts and .js only) that injects an
@@ -228,7 +344,7 @@ func renderOpenCodePlugin(binPath string) string {
 // sessionID for prompt-cache stability, invalidated on compaction) and fails
 // open on any error or timeout.
 import { execFile } from "node:child_process";
-
+%s
 const BIN = %s;
 const TIMEOUT_MS = 2500;
 const MAX_CACHE_ENTRIES = 512;
@@ -236,7 +352,7 @@ const MAX_CACHE_ENTRIES = 512;
 const snapshotCache = new Map();
 const inFlight = new Map();
 const sessionEpoch = new Map();
-
+%s
 function invalidateSession(sessionID) {
   const sid = typeof sessionID === "string" ? sessionID.trim() : "";
   if (!sid) return;
@@ -423,7 +539,7 @@ const AgentFastSnapshotPlugin = {
       });
     } catch {
       // Fail open on OpenCode versions that do not expose a compaction hook.
-    }
+    }%s
   },
 
   // OpenCode v1 entrypoint (dual-shape compatibility).
@@ -442,12 +558,12 @@ const AgentFastSnapshotPlugin = {
           const snap = await runSnapshot(baseDir, true);
           if (snap) output.context.push(snap);
         }
-      },
+      },%s
     };
   },
 };
 
 export default AgentFastSnapshotPlugin;
 export { AgentFastSnapshotPlugin };
-`, string(binLiteral))
+`, envImports, string(binLiteral), envHelper, v2ShellHook, v1ShellHook)
 }

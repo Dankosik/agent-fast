@@ -539,7 +539,8 @@ func stripTOMLComment(line string) string {
 
 func probeNodeMeta(searchDirs []string) string {
 	raw, _, pkgErr := readFirstSmallFile(searchDirs, "package.json", 65536)
-	_, hasPnpmWS := findFirstRegularFile(searchDirs, "pnpm-workspace.yaml")
+	pnpmWSRaw, _, pnpmWSErr := readFirstSmallFile(searchDirs, "pnpm-workspace.yaml", 16384)
+	hasPnpmWS := pnpmWSErr == nil
 
 	pm := ""
 	hasLockfile := false
@@ -588,7 +589,14 @@ func probeNodeMeta(searchDirs []string) string {
 		pm = "npm"
 	}
 
-	isWS := hasPnpmWS
+	var wsPatterns []string
+	if hasPnpmWS {
+		wsPatterns = parsePnpmWorkspacePackages(pnpmWSRaw)
+	}
+	if len(wsPatterns) == 0 && len(pkg.Workspaces) > 0 {
+		wsPatterns = parsePackageJSONWorkspaces(pkg.Workspaces)
+	}
+	isWS := hasPnpmWS || len(wsPatterns) > 0
 	if !isWS {
 		ws := bytes.TrimSpace(pkg.Workspaces)
 		if len(ws) > 0 && !bytes.Equal(ws, []byte("null")) && !bytes.Equal(ws, []byte("[]")) && !bytes.Equal(ws, []byte("{}")) {
@@ -598,7 +606,17 @@ func probeNodeMeta(searchDirs []string) string {
 
 	pmLabel := pm
 	if isWS {
-		pmLabel += " (workspace)"
+		if len(wsPatterns) > 0 {
+			shown := wsPatterns
+			extra := ""
+			if len(shown) > 4 {
+				extra = fmt.Sprintf(", +%d", len(shown)-4)
+				shown = shown[:4]
+			}
+			pmLabel += fmt.Sprintf(" (workspace: %s%s)", strings.Join(shown, ", "), extra)
+		} else {
+			pmLabel += " (workspace)"
+		}
 	}
 
 	if len(pkg.Scripts) > 0 {
@@ -623,11 +641,163 @@ func probeNodeMeta(searchDirs []string) string {
 	return fmt.Sprintf("node: %s", pmLabel)
 }
 
+func parsePnpmWorkspacePackages(raw []byte) []string {
+	sc := bufio.NewScanner(bytes.NewReader(raw))
+	inPackages := false
+	var out []string
+	seen := make(map[string]struct{})
+	for sc.Scan() {
+		line := sc.Text()
+		trimmed := strings.TrimSpace(stripYAMLInlineComment(line))
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		indent := countLeadingSpaces(line)
+		if indent == 0 {
+			if trimmed == "packages:" || strings.HasPrefix(trimmed, "packages:") {
+				inPackages = true
+				rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "packages:"))
+				if strings.HasPrefix(rest, "[") && strings.HasSuffix(rest, "]") {
+					inner := rest[1 : len(rest)-1]
+					for _, part := range strings.Split(inner, ",") {
+						addWorkspacePattern(&out, seen, part)
+					}
+					break
+				}
+				continue
+			}
+			if inPackages {
+				break
+			}
+			continue
+		}
+		if !inPackages {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "-") {
+			item := strings.TrimSpace(strings.TrimPrefix(trimmed, "-"))
+			addWorkspacePattern(&out, seen, item)
+		}
+	}
+	return out
+}
+
+func parsePackageJSONWorkspaces(raw json.RawMessage) []string {
+	var list []string
+	if err := json.Unmarshal(raw, &list); err != nil {
+		var obj struct {
+			Packages []string `json:"packages"`
+		}
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			return nil
+		}
+		list = obj.Packages
+	}
+	var out []string
+	seen := make(map[string]struct{}, len(list))
+	for _, item := range list {
+		addWorkspacePattern(&out, seen, item)
+	}
+	return out
+}
+
+func addWorkspacePattern(out *[]string, seen map[string]struct{}, raw string) {
+	s := strings.TrimSpace(raw)
+	s = strings.Trim(s, `"'`)
+	s = strings.TrimPrefix(s, "./")
+	if s == "" || strings.HasPrefix(s, "!") {
+		return
+	}
+	clean := sanitizeRepoText(s, 36)
+	if clean == "" {
+		return
+	}
+	if _, dup := seen[clean]; dup {
+		return
+	}
+	seen[clean] = struct{}{}
+	*out = append(*out, clean)
+}
+
+func parseGoWorkUses(raw []byte) []string {
+	sc := bufio.NewScanner(bytes.NewReader(raw))
+	inUse := false
+	var out []string
+	seen := make(map[string]struct{})
+	addUse := func(rawTok string) {
+		tok := strings.TrimSpace(rawTok)
+		tok = strings.Trim(tok, `"'`+"`")
+		tok = strings.TrimPrefix(tok, "./")
+		if tok == "" || tok == "." {
+			return
+		}
+		clean := sanitizeRepoText(tok, 36)
+		if clean == "" {
+			return
+		}
+		if _, dup := seen[clean]; dup {
+			return
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	for sc.Scan() {
+		line := sc.Text()
+		if idx := strings.Index(line, "//"); idx >= 0 {
+			line = line[:idx]
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if inUse {
+			if trimmed == ")" {
+				inUse = false
+				continue
+			}
+			if strings.HasSuffix(trimmed, ")") {
+				addUse(strings.TrimSuffix(trimmed, ")"))
+				inUse = false
+				continue
+			}
+			addUse(trimmed)
+			continue
+		}
+		if strings.HasPrefix(trimmed, "use ") || strings.HasPrefix(trimmed, "use\t") || trimmed == "use(" {
+			rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "use"))
+			if strings.HasPrefix(rest, "(") {
+				inUse = true
+				rest = strings.TrimSpace(strings.TrimPrefix(rest, "("))
+				if strings.HasSuffix(rest, ")") {
+					addUse(strings.TrimSuffix(rest, ")"))
+					inUse = false
+				} else if rest != "" {
+					addUse(rest)
+				}
+				continue
+			}
+			addUse(rest)
+		}
+	}
+	return out
+}
+
 func probeToolsMeta(searchDirs []string) string {
 	var items []string
 
-	if fileExistsInDirs(searchDirs, "go.work") {
-		items = append(items, "go.work")
+	if gwRaw, _, err := readFirstSmallFile(searchDirs, "go.work", 16384); err == nil {
+		uses := parseGoWorkUses(gwRaw)
+		if len(uses) > 0 {
+			shown := uses
+			extra := ""
+			if len(shown) > 4 {
+				extra = fmt.Sprintf(", +%d", len(shown)-4)
+				shown = shown[:4]
+			}
+			items = append(items, fmt.Sprintf("go.work (%s%s)", strings.Join(shown, ", "), extra))
+		} else {
+			items = append(items, "go.work")
+		}
 	}
 
 	justRaw, hasJust := readFirstOf(searchDirs, []string{"justfile", "Justfile", ".justfile"}, 98304)
@@ -777,23 +947,26 @@ func countCIWorkflows(searchDirs []string) int {
 func probeDocsMeta(searchDirs []string, agent AgentFormat) string {
 	var items []string
 
+	hasAgentsMD := fileExistsInDirs(searchDirs, "AGENTS.md")
+	hasClaudeMD := fileExistsInDirs(searchDirs, "CLAUDE.md")
+	hasGeminiMD := fileExistsInDirs(searchDirs, "GEMINI.md")
+
 	if fileExistsInDirs(searchDirs, "README.md") {
 		items = append(items, "README.md")
 	}
-	if agent != AgentClaude && agent != AgentCodex && agent != AgentOpenCode {
-		if fileExistsInDirs(searchDirs, "AGENTS.md") {
-			items = append(items, "AGENTS.md")
-		}
+	// Hide AGENTS.md on hosts that load it natively (or as fallback when GEMINI.md is absent).
+	hideAgentsMD := agent == AgentClaude || agent == AgentCodex || agent == AgentOpenCode ||
+		agent == AgentCursor || agent == AgentQwen || (agent == AgentGemini && !hasGeminiMD)
+	if hasAgentsMD && !hideAgentsMD {
+		items = append(items, "AGENTS.md")
 	}
-	if agent != AgentClaude {
-		if fileExistsInDirs(searchDirs, "CLAUDE.md") {
-			items = append(items, "CLAUDE.md")
-		}
+	// Hide CLAUDE.md on Claude Code and on OpenCode when it falls back to CLAUDE.md.
+	hideClaudeMD := agent == AgentClaude || (agent == AgentOpenCode && !hasAgentsMD)
+	if hasClaudeMD && !hideClaudeMD {
+		items = append(items, "CLAUDE.md")
 	}
-	if agent != AgentGemini {
-		if fileExistsInDirs(searchDirs, "GEMINI.md") {
-			items = append(items, "GEMINI.md")
-		}
+	if hasGeminiMD && agent != AgentGemini {
+		items = append(items, "GEMINI.md")
 	}
 	for _, handoffFile := range []string{"HANDOFF.md", "claude-progress.txt", "PROGRESS.md"} {
 		if fileExistsInDirs(searchDirs, handoffFile) {

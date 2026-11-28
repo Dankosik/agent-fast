@@ -157,6 +157,22 @@ func TestCmdSnapshotCompactAndAgents(t *testing.T) {
 		t.Fatalf("expected post-compaction header, got:\n%s", pcOut.String())
 	}
 
+	// Claude payload omitting cwd still resolves via CLAUDE_PROJECT_DIR and writes CLAUDE_ENV_FILE when --export-env is set.
+	envFile := filepath.Join(dir, "claude.env")
+	t.Setenv("CLAUDE_PROJECT_DIR", dir)
+	t.Setenv("CLAUDE_ENV_FILE", envFile)
+	t.Setenv("GIT_PAGER", "")
+	var envSnapOut bytes.Buffer
+	if code := runSnapshot([]string{"--agent", "claude", "--export-env"}, strings.NewReader(`{"session_id":"s1","hook_event_name":"SessionStart","source":"compact"}`), &envSnapOut, &errBuf); code != 0 {
+		t.Fatalf("claude --export-env exit %d", code)
+	}
+	if !strings.Contains(envSnapOut.String(), "[Workspace Snapshot (after compaction)]") {
+		t.Fatalf("expected missing-cwd Claude payload to resolve via CLAUDE_PROJECT_DIR, got:\n%s", envSnapOut.String())
+	}
+	if envRaw, err := os.ReadFile(envFile); err != nil || !strings.Contains(string(envRaw), "GIT_PAGER='cat'") {
+		t.Fatalf("expected --export-env to populate CLAUDE_ENV_FILE: err=%v raw=%q", err, string(envRaw))
+	}
+
 	// Fail open on invalid flags or unknown agent.
 	for _, badArgs := range [][]string{{"--unknown-flag"}, {"--agent", "nonexistent"}} {
 		var badOut bytes.Buffer

@@ -133,6 +133,9 @@ func hasRootProjectManifest(rootFiles []string) bool {
 }
 
 func snapshotHeaderPrefix(opts Options) string {
+	if opts.CwdChanged {
+		return "[Workspace Snapshot (cwd changed)]"
+	}
 	if opts.PostCompact {
 		return "[Workspace Snapshot (after compaction)]"
 	}

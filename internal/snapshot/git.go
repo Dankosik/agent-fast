@@ -3,6 +3,7 @@ package snapshot
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"regexp"
@@ -43,6 +44,7 @@ type commitEntry struct {
 type gitProbeResult struct {
 	meta             *gitMeta
 	statusOK         bool
+	statusTimedOut   bool
 	branch           string
 	upstreamAhead    int
 	upstreamBehind   int
@@ -89,8 +91,8 @@ func probeGit(ctx context.Context, dir string, meta *gitMeta, hasCodeGraphDB boo
 	}
 	res.headSHA = meta.headSHA
 
-	needStatus := opts.Agent != AgentClaude
-	needCommits := !opts.Compact && opts.Agent != AgentClaude
+	needStatus := opts.Agent != AgentClaude || opts.IncludeGitDetails
+	needCommits := !opts.Compact && (opts.Agent != AgentClaude || opts.IncludeGitDetails)
 	needLog := needCommits || (hasCodeGraphDB && !meta.isUnborn)
 	wantBaseDiff := meta.isFeatureBranch()
 	wantShortStat := wantBaseDiff && !opts.Compact
@@ -162,11 +164,15 @@ func probeGit(ctx context.Context, dir string, meta *gitMeta, hasCodeGraphDB boo
 		diffCancel()
 	}
 
+	if needStatus && statusErr != nil && (errors.Is(statusErr, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+		res.statusTimedOut = true
+	}
 	if needStatus && statusErr == nil && statusOut != "" {
 		res.statusOK = true
 		lines := strings.Split(strings.TrimRight(statusOut, "\r\n"), "\n")
 		var conflicts []string
-		var others []string
+		var tracked []string
+		var untracked []string
 		for _, line := range lines {
 			if strings.HasPrefix(line, "## ") {
 				res.branch, res.upstreamAhead, res.upstreamBehind, res.upstreamGone = parseStatusBranch(line[3:])
@@ -177,17 +183,19 @@ func probeGit(ctx context.Context, dir string, meta *gitMeta, hasCodeGraphDB boo
 				entry := formatDirtyEntry(line)
 				if isConflictPorcelainLine(line) {
 					conflicts = append(conflicts, entry)
+				} else if strings.HasPrefix(line, "??") {
+					untracked = append(untracked, entry)
 				} else {
-					others = append(others, entry)
+					tracked = append(tracked, entry)
 				}
 			}
 		}
 		res.conflictCount = len(conflicts)
-		if len(conflicts) > 0 {
-			res.dirty = append(conflicts, others...)
-		} else {
-			res.dirty = others
-		}
+		// Always prioritize conflicts, then tracked edits (M/A/D/R), then untracked files.
+		res.dirty = make([]string, 0, len(conflicts)+len(tracked)+len(untracked))
+		res.dirty = append(res.dirty, conflicts...)
+		res.dirty = append(res.dirty, tracked...)
+		res.dirty = append(res.dirty, untracked...)
 	}
 
 	if res.branch == "" {

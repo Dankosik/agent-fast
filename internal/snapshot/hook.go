@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -60,8 +61,14 @@ func ParseAgentFormat(raw string) (AgentFormat, bool) {
 // Cursor, Gemini CLI, and Qwen Code SessionStart/SubagentStart hook payloads.
 type HookPayload struct {
 	Cwd                   string   `json:"cwd"`
+	NewCwd                string   `json:"new_cwd"`
+	NewCwdCamel           string   `json:"newCwd"`
+	OldCwd                string   `json:"old_cwd"`
+	OldCwdCamel           string   `json:"oldCwd"`
 	ProjectDir            string   `json:"projectDir"`
 	ProjectDirSnake       string   `json:"project_dir"`
+	WorkspaceRoot         string   `json:"workspaceRoot"`
+	WorkspaceRootSnake    string   `json:"workspace_root"`
 	WorkspacePaths        []string `json:"workspacePaths"`
 	WorkspacePathsSnake   []string `json:"workspace_paths"`
 	WorkspaceRoots        []string `json:"workspaceRoots"`
@@ -102,7 +109,11 @@ func (p *HookPayload) WorkspaceDirs() []string {
 		dirs = append(dirs, s)
 	}
 
+	add(p.NewCwd)
+	add(p.NewCwdCamel)
 	add(p.Cwd)
+	add(p.WorkspaceRoot)
+	add(p.WorkspaceRootSnake)
 	add(p.ProjectDir)
 	add(p.ProjectDirSnake)
 	for _, list := range [][]string{p.WorkspacePaths, p.WorkspacePathsSnake, p.WorkspaceRoots, p.WorkspaceRootsSnake} {
@@ -111,6 +122,17 @@ func (p *HookPayload) WorkspaceDirs() []string {
 		}
 	}
 	return dirs
+}
+
+// OldCwdDir returns the previous working directory on CwdChanged payloads, if any.
+func (p *HookPayload) OldCwdDir() string {
+	if p == nil {
+		return ""
+	}
+	if s := strings.TrimSpace(p.OldCwd); s != "" {
+		return s
+	}
+	return strings.TrimSpace(p.OldCwdCamel)
 }
 
 // WorkspaceDir returns the first non-empty workspace directory from the hook payload.
@@ -164,7 +186,7 @@ func (p *HookPayload) DetectAgent() AgentFormat {
 	if p == nil {
 		return AgentAgy
 	}
-	if p.CursorVersion != "" || len(p.WorkspaceRootsSnake) > 0 {
+	if p.CursorVersion != "" || len(p.WorkspaceRootsSnake) > 0 || p.WorkspaceRootSnake != "" {
 		return AgentCursor
 	}
 	if p.ConversationID != "" || len(p.WorkspacePaths) > 0 || p.ArtifactDirectoryPath != "" {
@@ -253,22 +275,35 @@ func FormatHookOutput(agent AgentFormat, text string) string {
 // FormatHookOutputForEvent wraps snapshot text for the given hook event name
 // (defaulting to "SessionStart" when eventName is empty). For hosts using
 // hookSpecificOutput (Claude Code, Codex CLI, Qwen Code), eventName is echoed
-// in hookSpecificOutput.hookEventName so SubagentStart hooks validate cleanly.
+// in hookSpecificOutput.hookEventName so SubagentStart/PostCompact/CwdChanged
+// hooks validate cleanly.
 func FormatHookOutputForEvent(agent AgentFormat, eventName string, text string) string {
+	return FormatHookOutputWithEnv(agent, eventName, text, nil)
+}
+
+// FormatHookOutputWithEnv wraps snapshot text and optional session env vars
+// (used by Cursor sessionStart) in the target host's JSON contract.
+func FormatHookOutputWithEnv(agent AgentFormat, eventName string, text string, env map[string]string) string {
 	text = strings.TrimSpace(text)
+	ev := strings.TrimSpace(eventName)
+	if ev == "" {
+		ev = "SessionStart"
+	}
+
+	// Cursor's subagentStart is a permission gate (allow/deny), not a context-injection hook.
+	// Always fail safe with {"permission":"allow"} so legacy subagentStart configs never block.
+	if agent == AgentCursor && strings.EqualFold(ev, "subagentStart") {
+		return "{\"permission\":\"allow\"}\n"
+	}
+
 	if agent == AgentPlain || agent == AgentOpenCode {
 		if text == "" {
 			return ""
 		}
 		return text + "\n"
 	}
-	if text == "" {
+	if text == "" && !(agent == AgentCursor && len(env) > 0) {
 		return "{}\n"
-	}
-
-	ev := strings.TrimSpace(eventName)
-	if ev == "" {
-		ev = "SessionStart"
 	}
 
 	var payload any
@@ -281,9 +316,14 @@ func FormatHookOutputForEvent(agent AgentFormat, eventName string, text string) 
 			},
 		}
 	case AgentCursor:
-		payload = map[string]any{
-			"additional_context": text,
+		cursorPayload := map[string]any{}
+		if text != "" {
+			cursorPayload["additional_context"] = text
 		}
+		if len(env) > 0 {
+			cursorPayload["env"] = env
+		}
+		payload = cursorPayload
 	default: // AgentAgy
 		payload = map[string]any{
 			"injectSteps": []map[string]any{
@@ -303,7 +343,7 @@ func FormatHookOutputForEvent(agent AgentFormat, eventName string, text string) 
 	return string(raw) + "\n"
 }
 
-// RunHook executes the complete fail-open SessionStart/SubagentStart flow.
+// RunHook executes the complete fail-open SessionStart/SubagentStart/PostCompact/CwdChanged flow.
 func RunHook(ctx context.Context, stdin io.Reader, agent AgentFormat, fallbackCwd string, opts Options) string {
 	var (
 		payload    *HookPayload
@@ -333,13 +373,16 @@ func RunHook(ctx context.Context, stdin io.Reader, agent AgentFormat, fallbackCw
 		case "compact":
 			opts.PostCompact = true
 		}
+		switch {
+		case strings.EqualFold(eventName, "PostCompact"):
+			opts.PostCompact = true
+			opts.IncludeGitDetails = true
+		case strings.EqualFold(eventName, "CwdChanged"):
+			opts.CwdChanged = true
+			opts.Compact = true
+		}
 		if subType := payload.SubagentType(); subType != "" && shouldSkipAgentType(subType, opts.SkipAgentTypes) {
 			return FormatHookOutputForEvent(agent, eventName, "")
-		}
-	}
-	if len(roots) == 0 {
-		if fb := strings.TrimSpace(fallbackCwd); fb != "" {
-			roots = []string{fb}
 		}
 	}
 	if agent == AgentAuto || agent == "" {
@@ -349,10 +392,82 @@ func RunHook(ctx context.Context, stdin io.Reader, agent AgentFormat, fallbackCw
 		opts.Agent = agent
 	}
 	if len(roots) == 0 {
+		if fb := strings.TrimSpace(fallbackCwd); fb != "" {
+			roots = []string{fb}
+		} else if hasPayload {
+			// Guard against host bugs that omit cwd in valid hook JSON (e.g. Claude
+			// clear/compact). Never fall back to os.Getwd() on Antigravity where the
+			// hook process runs inside the plugin directory instead of the workspace.
+			if envDir := hostProjectDirEnv(agent); envDir != "" {
+				roots = []string{envDir}
+			} else if agent != AgentAgy && strings.TrimSpace(opts.ProcessCwd) != "" {
+				roots = []string{strings.TrimSpace(opts.ProcessCwd)}
+			}
+		}
+	}
+	if len(roots) == 0 {
 		return FormatHookOutputForEvent(agent, eventName, "")
 	}
+
+	// Cursor subagentStart is a permission gate, not context injection — skip snapshot work.
+	if agent == AgentCursor && strings.EqualFold(eventName, "subagentStart") {
+		return FormatHookOutputForEvent(agent, eventName, "")
+	}
+
+	var cursorEnv map[string]string
+	if opts.ExportEnv {
+		safeRoots := filterSafeRoots(roots)
+		if len(safeRoots) > 0 {
+			exportEnv := BuildExportEnv(safeRoots[0])
+			envFile := strings.TrimSpace(opts.ClaudeEnvFile)
+			if envFile == "" && agent == AgentClaude {
+				envFile = strings.TrimSpace(os.Getenv("CLAUDE_ENV_FILE"))
+			}
+			if envFile != "" {
+				_ = WriteClaudeEnvFile(envFile, exportEnv)
+			}
+			if agent == AgentCursor {
+				cursorEnv = exportEnv
+			}
+		}
+	}
+
+	// On CwdChanged, stay completely silent (0 prompt tokens) when still inside the
+	// same git root / worktree; emit a compact snapshot only on repo/worktree switches.
+	if opts.CwdChanged && hasPayload && payload != nil {
+		if oldDir := payload.OldCwdDir(); oldDir != "" {
+			safeRoots := filterSafeRoots(roots)
+			if len(safeRoots) == 0 || sameWorkspaceScope(oldDir, safeRoots[0]) {
+				return FormatHookOutputWithEnv(agent, eventName, "", cursorEnv)
+			}
+		}
+	}
+
 	text := BuildMulti(ctx, roots, opts)
-	return FormatHookOutputForEvent(agent, eventName, text)
+	return FormatHookOutputWithEnv(agent, eventName, text, cursorEnv)
+}
+
+func hostProjectDirEnv(agent AgentFormat) string {
+	switch agent {
+	case AgentClaude:
+		return strings.TrimSpace(os.Getenv("CLAUDE_PROJECT_DIR"))
+	case AgentGemini:
+		return strings.TrimSpace(os.Getenv("GEMINI_PROJECT_DIR"))
+	default:
+		return ""
+	}
+}
+
+func sameWorkspaceScope(oldDir, newDir string) bool {
+	if samePath(oldDir, newDir) {
+		return true
+	}
+	oldRoot := findGitRoot(oldDir)
+	newRoot := findGitRoot(newDir)
+	if oldRoot != "" && newRoot != "" {
+		return samePath(oldRoot, newRoot)
+	}
+	return false
 }
 
 func shouldSkipAgentType(subType string, skipList []string) bool {

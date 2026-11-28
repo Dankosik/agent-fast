@@ -130,8 +130,8 @@ func TestCmdHookConfigAllAgents(t *testing.T) {
 		if len(doc.Hooks["sessionStart"]) != 1 || doc.Hooks["sessionStart"][0].Command != fmt.Sprintf("%q snapshot --agent cursor", binPath) {
 			t.Fatalf("unexpected cursor sessionStart: %+v", doc.Hooks["sessionStart"])
 		}
-		if len(doc.Hooks["subagentStart"]) != 1 || doc.Hooks["subagentStart"][0].Command != fmt.Sprintf("%q snapshot --agent cursor --compact", binPath) {
-			t.Fatalf("unexpected cursor subagentStart: %+v", doc.Hooks["subagentStart"])
+		if len(doc.Hooks["subagentStart"]) != 0 {
+			t.Fatalf("cursor hook-config must omit subagentStart (permission gate): %+v", doc.Hooks["subagentStart"])
 		}
 	})
 
@@ -240,7 +240,6 @@ func TestCmdHookConfigAllAgents(t *testing.T) {
 			omitKey string
 		}{
 			{"claude", "SubagentStart", "SessionStart"},
-			{"cursor", "subagentStart", "sessionStart"},
 			{"qwen", "SubagentStart", "SessionStart"},
 		} {
 			var out, errBuf bytes.Buffer
@@ -256,7 +255,7 @@ func TestCmdHookConfigAllAgents(t *testing.T) {
 			}
 		}
 
-		for _, unsupported := range []string{"codex", "agy", "gemini", "opencode"} {
+		for _, unsupported := range []string{"codex", "cursor", "agy", "gemini", "opencode"} {
 			var out, errBuf bytes.Buffer
 			if code := runHookConfig([]string{"--agent", unsupported, "--bin", binPath, "--subagent"}, &out, &errBuf); code != 2 {
 				t.Fatalf("%s --subagent expected exit 2, got %d (out=%q err=%q)", unsupported, code, out.String(), errBuf.String())
@@ -264,6 +263,34 @@ func TestCmdHookConfigAllAgents(t *testing.T) {
 			if out.Len() != 0 {
 				t.Fatalf("%s --subagent expected empty stdout on error, got %q", unsupported, out.String())
 			}
+		}
+	})
+
+	t.Run("export-env-and-cwd-changed", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		if code := runHookConfig([]string{"--agent", "claude", "--bin", binPath, "--export-env", "--cwd-changed"}, &out, &errBuf); code != 0 {
+			t.Fatalf("claude --export-env --cwd-changed exit %d, stderr=%s", code, errBuf.String())
+		}
+		s := out.String()
+		for _, want := range []string{`"CwdChanged"`, `snapshot --agent claude --export-env`} {
+			if !strings.Contains(s, want) {
+				t.Errorf("claude config missing %q:\n%s", want, s)
+			}
+		}
+
+		out.Reset()
+		errBuf.Reset()
+		if code := runHookConfig([]string{"--agent", "cursor", "--bin", binPath, "--export-env"}, &out, &errBuf); code != 0 {
+			t.Fatalf("cursor --export-env exit %d, stderr=%s", code, errBuf.String())
+		}
+		if !strings.Contains(out.String(), `snapshot --agent cursor --export-env`) {
+			t.Errorf("cursor --export-env missing flag:\n%s", out.String())
+		}
+
+		out.Reset()
+		errBuf.Reset()
+		if code := runHookConfig([]string{"--agent", "codex", "--bin", binPath, "--cwd-changed"}, &out, &errBuf); code != 2 {
+			t.Fatalf("codex --cwd-changed expected exit 2, got %d", code)
 		}
 	})
 
@@ -382,19 +409,19 @@ releaseSlowGet();
 await afterPromise;
 assert.notEqual(evSlow.system[0].text, evAfter.system[0].text, "pre-compaction in-flight snapshot must not poison post-compaction cache");
 
-// 6. v1 server entrypoint pushes plain string and invalidates on experimental.session.compacting.
-const v1 = await plugin.server({ directory: "/tmp/v1proj" });
-const v1Out = { system: [] };
-await v1["experimental.chat.system.transform"]({ sessionID: "v1s" }, v1Out);
-assert.ok(typeof v1Out.system[0] === "string" && v1Out.system[0].startsWith("[Workspace Snapshot (at session start)] demo-run-"));
-const v1First = v1Out.system[0];
-const v1Comp = { context: [] };
-await v1["experimental.session.compacting"]({ sessionID: "v1s" }, v1Comp);
-assert.equal(v1Comp.context.length, 1, "compacting hook should push refreshed snapshot when output.context[] is present");
-const v1Out2 = { system: [] };
-await v1["experimental.chat.system.transform"]({ sessionID: "v1s" }, v1Out2);
-assert.notEqual(v1Out2.system[0], v1First);
-`, pluginPath)
+	// 6. v1 server entrypoint pushes plain string and invalidates on experimental.session.compacting.
+	const v1 = await plugin.server({ directory: "/tmp/v1proj" });
+	const v1Out = { system: [] };
+	await v1["experimental.chat.system.transform"]({ sessionID: "v1s" }, v1Out);
+	assert.ok(typeof v1Out.system[0] === "string" && v1Out.system[0].startsWith("[Workspace Snapshot (at session start)] demo-run-"));
+	const v1First = v1Out.system[0];
+	const v1Comp = { context: [] };
+	await v1["experimental.session.compacting"]({ sessionID: "v1s" }, v1Comp);
+	assert.equal(v1Comp.context.length, 1, "compacting hook should push refreshed snapshot when output.context[] is present");
+	const v1Out2 = { system: [] };
+	await v1["experimental.chat.system.transform"]({ sessionID: "v1s" }, v1Out2);
+	assert.notEqual(v1Out2.system[0], v1First);
+	`, pluginPath)
 	if err := os.WriteFile(runner, []byte(runnerJS), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -402,5 +429,54 @@ assert.notEqual(v1Out2.system[0], v1First);
 	cmd := exec.Command(nodePath, runner)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("node runtime verification of OpenCode plugin failed: %v\n%s", err, string(out))
+	}
+
+	// 7. Verify --export-env wires v2 ctx.shell.hook("create.before") and v1 "shell.env" cleanly.
+	t.Setenv("GIT_PAGER", "")
+	t.Setenv("PAGER", "")
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("VIRTUAL_ENV", "")
+	projWithVenv := filepath.Join(dir, "pyproj")
+	venvBin := filepath.Join(projWithVenv, ".venv", "bin")
+	if err := os.MkdirAll(venvBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	envPluginPath := filepath.Join(dir, "agent-fast-snapshot-env.js")
+	if err := os.WriteFile(envPluginPath, []byte(renderOpenCodePluginWithOpts(fakeBin, true)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	envRunner := filepath.Join(dir, "verify-env.mjs")
+	envRunnerJS := fmt.Sprintf(`
+import assert from "node:assert/strict";
+import plugin from %q;
+
+let shellBefore;
+await plugin.setup({
+  directory: %q,
+  session: { async hook() {} },
+  shell: {
+    async hook(name, fn) { if (name === "create.before") shellBefore = fn; },
+  },
+});
+assert.equal(typeof shellBefore, "function");
+const v2Ev = { cwd: %q, env: { PATH: "/usr/bin" } };
+await shellBefore(v2Ev);
+assert.ok(v2Ev.env.PATH.startsWith(%q), "v2 create.before must prepend .venv/bin: " + v2Ev.env.PATH);
+assert.equal(v2Ev.env.GIT_PAGER, "cat");
+assert.equal(v2Ev.env.NO_COLOR, "1");
+
+const v1 = await plugin.server({ directory: %q });
+const v1EnvOut = { env: { PATH: "/usr/bin", PAGER: "less" } };
+await v1["shell.env"]({ cwd: %q }, v1EnvOut);
+assert.ok(v1EnvOut.env.PATH.startsWith(%q), "v1 shell.env must prepend .venv/bin");
+assert.equal(v1EnvOut.env.PAGER, "less", "existing PAGER must not be overridden");
+assert.equal(v1EnvOut.env.GIT_PAGER, "cat");
+`, envPluginPath, projWithVenv, projWithVenv, venvBin, projWithVenv, projWithVenv, venvBin)
+	if err := os.WriteFile(envRunner, []byte(envRunnerJS), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	envCmd := exec.Command(nodePath, envRunner)
+	if out, err := envCmd.CombinedOutput(); err != nil {
+		t.Fatalf("node runtime verification of OpenCode --export-env plugin failed: %v\n%s", err, string(out))
 	}
 }

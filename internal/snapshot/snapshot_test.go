@@ -89,7 +89,7 @@ func TestBuildWorkspaceSnapshot(t *testing.T) {
 		"codegraph: ready",
 		"go: example.com/demo (go 1.24)",
 		"rust: cargo workspace [crates/api, crates/auth]",
-		"node: pnpm (workspace) | scripts: build, test",
+		"node: pnpm (workspace: web) | scripts: build, test",
 		"tools: mise.toml, justfile, Makefile (build, test), ci (2 workflows)",
 		"docs: README.md, AGENTS.md, docs/ (1), plans/ (1), .agents/skills/ (1)",
 		"cmd/ [app/]",

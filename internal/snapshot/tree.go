@@ -656,7 +656,7 @@ func dedupeTreeWithMeta(info treeInfo, metaDocs string) treeInfo {
 			omitFiles["Cargo.toml"] = struct{}{}
 		case strings.HasPrefix(line, "node: ") && !strings.HasPrefix(line, "node: subdirs ["):
 			omitFiles["package.json"] = struct{}{}
-			if strings.Contains(line, "(workspace)") {
+			if strings.Contains(line, "(workspace") {
 				omitFiles["pnpm-workspace.yaml"] = struct{}{}
 			}
 		case strings.HasPrefix(line, "python: ") && !strings.HasPrefix(line, "python: subdirs ["):

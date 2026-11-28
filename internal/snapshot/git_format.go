@@ -15,11 +15,7 @@ func formatHeaderGit(primaryDir string, g gitProbeResult, opts Options, capBytes
 		rootName := sanitizeRepoText(filepath.Base(g.meta.gitRoot), 64)
 		name = fmt.Sprintf("%s (%s)", rootName, sanitizeRepoText(g.meta.subpath, 64))
 	}
-	headerPrefix := "[Workspace Snapshot (at session start)]"
-	if opts.PostCompact {
-		headerPrefix = "[Workspace Snapshot (after compaction)]"
-	}
-	header := fmt.Sprintf("%s %s", headerPrefix, name)
+	header := fmt.Sprintf("%s %s", snapshotHeaderPrefix(opts), name)
 	if len(header) > capBytes {
 		return budget.SliceUTF8Bytes(header, capBytes)
 	}
@@ -89,9 +85,17 @@ func formatHeaderGit(primaryDir string, g gitProbeResult, opts Options, capBytes
 			} else {
 				statusParts = append(statusParts, fmt.Sprintf("%d dirty", len(g.dirty)))
 			}
+		} else if g.statusTimedOut {
+			statusParts = append(statusParts, "status timeout")
 		}
 		if g.meta.stashCount > 0 {
 			statusParts = append(statusParts, pluralCount(g.meta.stashCount, "stash", "stashes"))
+		}
+		if g.meta.uninitSubmodules > 0 {
+			statusParts = append(statusParts, pluralCount(g.meta.uninitSubmodules, "uninit submodule", "uninit submodules"))
+		}
+		if g.meta.hasLFS {
+			statusParts = append(statusParts, "lfs")
 		}
 		paren := strings.Join(statusParts, ", ")
 		gitLine := fmt.Sprintf("git: %s%s", branch, shaPart)
@@ -128,8 +132,9 @@ func formatHeaderGit(primaryDir string, g gitProbeResult, opts Options, capBytes
 		}
 	}
 
-	// Compact mode and Claude delta omit dirty file list & commits echo.
-	if opts.Compact || opts.Agent == AgentClaude {
+	// Compact mode and Claude delta (unless PostCompact git details are requested)
+	// omit dirty file list & commits echo.
+	if opts.Compact || (opts.Agent == AgentClaude && !opts.IncludeGitDetails) {
 		return strings.Join(lines, "\n")
 	}
 
@@ -139,11 +144,12 @@ func formatHeaderGit(primaryDir string, g gitProbeResult, opts Options, capBytes
 		commitReserve = min(125, max(0, (capBytes-used)/2))
 	}
 
-	// 4. dirty: compact file list (<=6) or top-level dir aggregation (>6).
+	// 4. dirty: compact file list (<=6, or <=12 in PostCompact Artifact Trail mode)
+	// or top-level dir aggregation above that threshold.
 	if len(g.dirty) > 0 {
 		dirtyBudget := capBytes - used - 1 - commitReserve
 		if dirtyBudget >= 24 {
-			dirtyLines := formatDirtyLines(g.dirty, dirtyBudget)
+			dirtyLines := formatDirtyLinesMode(g.dirty, dirtyBudget, opts.PostCompact)
 			for _, dl := range dirtyLines {
 				appendLine(dl)
 			}
@@ -281,16 +287,28 @@ func disambiguateWorktreeName(name, wtPath string) string {
 }
 
 func formatDirtyLines(dirty []string, maxBytes int) []string {
+	return formatDirtyLinesMode(dirty, maxBytes, false)
+}
+
+func formatDirtyLinesMode(dirty []string, maxBytes int, postCompact bool) []string {
 	if len(dirty) == 0 {
 		return nil
 	}
-	if len(dirty) > 6 {
+	listThreshold := 6
+	maxEntries := 8
+	maxLines := 2
+	if postCompact {
+		listThreshold = 12
+		maxEntries = 12
+		maxLines = 3
+	}
+	if len(dirty) > listThreshold {
 		if agg := formatDirtyAggregated(dirty, maxBytes); agg != "" {
 			return []string{agg}
 		}
 		return nil
 	}
-	return formatDirtyFileList(dirty, maxBytes)
+	return formatDirtyFileList(dirty, maxBytes, maxEntries, maxLines)
 }
 
 func formatDirtyAggregated(dirty []string, maxBytes int) string {
@@ -399,15 +417,17 @@ func dirtyEntryBucket(entry string) string {
 	return "root"
 }
 
-func formatDirtyFileList(dirty []string, maxBytes int) []string {
+func formatDirtyFileList(dirty []string, maxBytes, maxEntries, maxLines int) []string {
 	const (
-		maxEntries = 8
-		line1Pref  = "  dirty: "
-		line2Pref  = "    "
-		maxLine1   = 118
+		line1Pref = "  dirty: "
+		lineNPref = "    "
+		maxLineW  = 118
 	)
 	if len(dirty) == 0 || maxBytes < len(line1Pref)+6 {
 		return nil
+	}
+	if maxLines < 1 {
+		maxLines = 1
 	}
 
 	total := len(dirty)
@@ -419,14 +439,14 @@ func formatDirtyFileList(dirty []string, maxBytes int) []string {
 		usedBytes  int
 		shown      int
 		lineNum    = 1
-		curMaxLine = min(maxLine1, maxBytes)
+		curMaxLine = min(maxLineW, maxBytes)
 	)
 	cur.WriteString(line1Pref)
 
 	for i := 0; i < capEntries; i++ {
 		item := dirty[i]
 		sep := ""
-		if cur.Len() > len(line1Pref) && lineNum == 1 || (lineNum == 2 && cur.Len() > len(line2Pref)) {
+		if (lineNum == 1 && cur.Len() > len(line1Pref)) || (lineNum > 1 && cur.Len() > len(lineNPref)) {
 			sep = ", "
 		}
 		remAfter := total - (i + 1)
@@ -437,8 +457,8 @@ func formatDirtyFileList(dirty []string, maxBytes int) []string {
 
 		// Does item fit on current line AND inside total maxBytes?
 		totalIfAdded := usedBytes + cur.Len() + len(sep) + len(item) + suffixLen
-		if lineNum == 2 {
-			totalIfAdded++ // newline between line 1 and line 2
+		if lineNum > 1 {
+			totalIfAdded += len(lines) // newlines between emitted lines and cur
 		}
 		fitsLine := cur.Len()+len(sep)+len(item)+suffixLen <= curMaxLine
 		fitsTotal := totalIfAdded <= maxBytes
@@ -450,18 +470,22 @@ func formatDirtyFileList(dirty []string, maxBytes int) []string {
 			continue
 		}
 
-		// Try wrapping to line 2 if we are on line 1 and already placed >=1 item.
-		if lineNum == 1 && shown > 0 {
-			l1 := cur.String()
-			remTotal := maxBytes - len(l1) - 1
-			line2Cap := min(maxLine1, remTotal)
-			if line2Cap >= len(line2Pref)+len(item)+suffixLen {
-				lines = append(lines, l1)
-				usedBytes = len(l1)
-				lineNum = 2
+		// Try wrapping to the next line if budget allows and we already placed >=1 item.
+		if lineNum < maxLines && shown > 0 {
+			prev := cur.String()
+			newUsed := usedBytes + len(prev)
+			if len(lines) > 0 {
+				newUsed++ // newline before prev
+			}
+			remTotal := maxBytes - newUsed - 1 // newline before next line
+			nextCap := min(maxLineW, remTotal)
+			if nextCap >= len(lineNPref)+len(item)+suffixLen {
+				lines = append(lines, prev)
+				usedBytes = newUsed
+				lineNum++
 				cur.Reset()
-				cur.WriteString(line2Pref)
-				curMaxLine = line2Cap
+				cur.WriteString(lineNPref)
+				curMaxLine = nextCap
 				cur.WriteString(item)
 				shown++
 				continue
@@ -485,7 +509,11 @@ func formatDirtyFileList(dirty []string, maxBytes int) []string {
 	}
 	if extra := total - shown; extra > 0 {
 		suffix := fmt.Sprintf(", ... (+%d more)", extra)
-		if usedBytes+len(lines)+cur.Len()+len(suffix) <= maxBytes {
+		sepBytes := 0
+		if len(lines) > 0 {
+			sepBytes = 1
+		}
+		if usedBytes+sepBytes+cur.Len()+len(suffix) <= maxBytes {
 			cur.WriteString(suffix)
 		}
 	}

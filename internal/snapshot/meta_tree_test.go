@@ -84,7 +84,7 @@ func TestNodePackageManagerDetection(t *testing.T) {
 				"package.json": `{"workspaces":["packages/*"],"scripts":{"test":"bun test"}}`,
 				"bun.lock":     "",
 			},
-			want: "node: bun (workspace) | scripts: test",
+			want: "node: bun (workspace: packages/*) | scripts: test",
 		},
 		{
 			name: "yarn lock",

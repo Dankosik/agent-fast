@@ -18,14 +18,19 @@ const DefaultCompactMaxBytes = 500
 
 // Options controls snapshot generation budgets, timeouts, and host-specific formatting.
 type Options struct {
-	MaxBytes       int
-	GitTimeout     time.Duration
-	ScanTimeout    time.Duration
-	Agent          AgentFormat
-	Compact        bool
-	PostCompact    bool
-	NoTree         bool
-	SkipAgentTypes []string
+	MaxBytes          int
+	GitTimeout        time.Duration
+	ScanTimeout       time.Duration
+	Agent             AgentFormat
+	Compact           bool
+	PostCompact       bool
+	CwdChanged        bool
+	IncludeGitDetails bool
+	ExportEnv         bool
+	NoTree            bool
+	SkipAgentTypes    []string
+	ProcessCwd        string
+	ClaudeEnvFile     string
 }
 
 // DefaultOptions returns fast, cache-friendly defaults for SessionStart hooks.
@@ -249,21 +254,22 @@ func assembleSnapshot(
 		gitCap = max(48, (maxBytes*42)/100)
 		metaCap = max(32, (maxBytes*30)/100)
 	} else if maxBytes >= budget.DefaultSnapshotMaxBytes {
-		if opts.Agent == AgentClaude {
+		claudeDelta := opts.Agent == AgentClaude && !opts.IncludeGitDetails
+		if claudeDelta {
 			gitCap = 319
 		} else {
 			gitCap = 519
 		}
 		if opts.PostCompact {
-			if opts.Agent == AgentClaude {
+			if claudeDelta {
 				gitCap = 360
 			} else {
-				gitCap = 600
+				gitCap = 640
 			}
 		}
 		metaCap = 379
 	} else {
-		if opts.Agent == AgentClaude {
+		if opts.Agent == AgentClaude && !opts.IncludeGitDetails {
 			gitCap = max(48, (maxBytes*24)/100)
 		} else {
 			gitCap = max(48, (maxBytes*35)/100)
@@ -300,6 +306,15 @@ func assembleSnapshot(
 	}
 
 	treeRes = dedupeTreeWithMeta(treeRes, metaDocs)
+	if opts.Agent == AgentQwen && len(treeRes.files) > 0 {
+		filtered := make([]string, 0, len(treeRes.files))
+		for _, f := range treeRes.files {
+			if f != "QWEN.md" {
+				filtered = append(filtered, f)
+			}
+		}
+		treeRes.files = filtered
+	}
 
 	treeSection := ""
 	if !opts.NoTree && treeBudget > 0 {

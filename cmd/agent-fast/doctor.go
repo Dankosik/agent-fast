@@ -99,14 +99,19 @@ func runDoctorHomes(args []string, homeDirs []string, stdout, stderr io.Writer) 
 		compactOpts.Compact = true
 		compactSnap := snapshot.Build(context.Background(), cwd, compactOpts)
 
+		pcOpts := opts
+		pcOpts.PostCompact = true
+		pcSnap := snapshot.Build(context.Background(), cwd, pcOpts)
+
 		det := "ok"
 		if snap1 != snap2 {
 			det = "MISMATCH"
 			warn("snapshot output was not byte-for-byte deterministic across two immediate runs")
 		}
-		fmt.Fprintf(stdout, "  full   : %d / %d B (%s, determinism: %s)\n",
+		fmt.Fprintf(stdout, "  full        : %d / %d B (%s, determinism: %s)\n",
 			len(snap1), budget.DefaultSnapshotMaxBytes, elapsed.Round(100*time.Microsecond), det)
-		fmt.Fprintf(stdout, "  compact: %d / %d B\n", len(compactSnap), snapshot.DefaultCompactMaxBytes)
+		fmt.Fprintf(stdout, "  post-compact: %d / %d B\n", len(pcSnap), budget.DefaultSnapshotMaxBytes)
+		fmt.Fprintf(stdout, "  compact     : %d / %d B\n", len(compactSnap), snapshot.DefaultCompactMaxBytes)
 		if len(snap1) > 8000 {
 			warn(fmt.Sprintf("snapshot size (%d B) approaches Claude Code's 10,000-char hook truncation limit", len(snap1)))
 		}
@@ -323,6 +328,7 @@ func auditAgentConfigs(kind string, paths []string, checkResumeMatcher bool, rec
 			for _, h := range doc.Hooks["subagentStart"] {
 				if strings.Contains(h.Command, "agent-fast") {
 					fileHit = true
+					res.issues = append(res.issues, fmt.Sprintf("subagentStart in %s is a permission gate (allow/deny), not context injection (remove subagentStart)", p))
 					if msg := checkCommandBinary(h.Command); msg != "" {
 						res.issues = append(res.issues, msg)
 					}
@@ -371,6 +377,19 @@ func auditAgentConfigs(kind string, paths []string, checkResumeMatcher bool, rec
 					}
 					if msg := checkCommandBinary(h.Command); msg != "" {
 						res.issues = append(res.issues, msg)
+					}
+				}
+			}
+			for _, extraEvent := range []string{"PostCompact", "CwdChanged"} {
+				for _, group := range doc.Hooks[extraEvent] {
+					for _, h := range group.Hooks {
+						if !strings.Contains(h.Command, "agent-fast") {
+							continue
+						}
+						fileHit = true
+						if msg := checkCommandBinary(h.Command); msg != "" {
+							res.issues = append(res.issues, msg)
+						}
 					}
 				}
 			}

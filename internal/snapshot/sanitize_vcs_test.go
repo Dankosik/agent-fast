@@ -3,6 +3,7 @@ package snapshot
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -349,6 +350,15 @@ line-length = 100
 }
 
 func execGitAllowErr(dir string, args ...string) error {
-	_, err := runGit(context.Background(), dir, args...)
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Test",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Test",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+		"GIT_TERMINAL_PROMPT=0",
+	)
+	_, err := cmd.CombinedOutput()
 	return err
 }

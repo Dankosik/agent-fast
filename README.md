@@ -20,12 +20,12 @@ If you already use a CLI toolkit like [`agent-ready`](https://github.com/Dankosi
 
 `agent-fast` focuses strictly on the **two remaining latency bottlenecks** in one tiny static Go binary with **zero external dependencies**:
 
-1. **Cross-agent `SessionStart` & `SubagentStart` workspace snapshot (`agent-fast snapshot`)** — runs once at startup (~13–30 ms, `≤ 1.5 KB` UTF-8 full or `≤ 500 B` `--compact`) across **Claude Code, Codex CLI, Google Antigravity, Cursor, OpenCode, and Qwen Code**. Eliminates 1–3 cold-start orientation turns with 100% prompt-cache determinism (zero `time.Now()` / volatile relative ages) and an explicit `(at session start)` point-in-time header:
-   - **Strict per-section budgets & deduplicated code-first `tree:`**: caps `header+git` (`≤ 520 B`, or `≤ 320 B` on Claude) and `meta+docs` (`≤ 380 B`), sorts regular code directories/files ahead of dotfiles, collapses `>2` top-level dotdirs into a compact `dotdirs:` line, filters lockfiles and repo boilerplate (`*.lock`, `go.sum`, `LICENSE*`, `CHANGELOG.md`, `.gitignore`, `.env`, `.artifacts/`, `.sqlx/`, `*.tsbuildinfo`), and deduplicates manifests, tool configs, single-purpose `.github/`/`workflows` & `.agents/`/`skills`, and `docs:` directories already surfaced above so real source folders always survive inside `≤ 1.5 KB`.
-   - **Zero-spawn `.git` inspection + fast worktree/dirty summaries**: parses `.git` (dir or linked worktree), `commondir`, HEAD `@sha` (loose & `packed-refs`), `wt:` (with `< 0.5 ms` fast path for `>16` worktrees, `<repo>.` prefix trimming, and duplicate basename disambiguation), and base ref in pure Go; aggregates `dirty:` by top-level directory when `>6` files are modified; skips boilerplate PR/branch merge commits in `commits:` while keeping real HEAD `@sha`/timestamps; runs `rev-list` + `diff --shortstat` in parallel only on feature branches (`diff --shortstat` skipped in `--compact`).
+1. **Cross-agent `SessionStart` & `SubagentStart` workspace snapshot (`agent-fast snapshot`)** — runs once at startup (~11–30 ms, `≤ 1.5 KB` UTF-8 full or `≤ 500 B` `--compact`) across **Claude Code, Codex CLI, Google Antigravity, Cursor, Gemini CLI, OpenCode, and Qwen Code**. Eliminates 1–3 cold-start orientation turns with 100% prompt-cache determinism (zero `time.Now()` / volatile relative ages), repo-metadata prompt-injection sanitization, and an explicit `(at session start)` / `(after compaction)` point-in-time header:
+   - **Strict per-section budgets & deduplicated code-first `tree:`**: caps `header+git` (`≤ 520 B`, or `≤ 320 B` on Claude) and `meta+docs` (`≤ 380 B`), sorts regular code directories/files ahead of dotfiles, collapses `>2` top-level dotdirs into a compact `dotdirs:` line, filters lockfiles and repo boilerplate (`*.lock`, `go.sum`, `LICENSE*`, `CHANGELOG.md`, `.gitignore`, `.env`, `.artifacts/`, `.sqlx/`, `*.tsbuildinfo`), deduplicates manifests, tool/gate configs, single-purpose `.github/`/`workflows`, `.agents/`/`skills`, `.claude/`/`plans`, `.devcontainer/`, and `docs:`/continuity dirs already surfaced above, and supports `--no-tree` for ultra-minimal snapshots.
+   - **Zero-spawn `.git`/`.jj` inspection + operational VCS guardrails**: parses `.git` (dir or linked worktree), `commondir`, HEAD `@sha` (loose & `packed-refs`), active Git operations (`MERGING`, `REBASING N/M`, `CHERRY-PICKING`, `REVERTING`, `BISECTING`), merge conflict counts (prioritizing conflicted `UU`/`AA`/`DD` paths first in `dirty:`), `stashes` count, colocated/standalone Jujutsu (`.jj/`), `wt:` (with `< 0.5 ms` fast path for `>16` worktrees, `<repo>.` prefix trimming, and duplicate basename disambiguation), and base ref in pure Go; aggregates `dirty:` by top-level directory when `>6` files are modified; skips boilerplate PR/branch merge commits in `commits:` while keeping real HEAD `@sha`/timestamps; runs `rev-list` + `diff --shortstat` in parallel only on feature branches (`diff --shortstat` skipped in `--compact`).
    - **Explicit `codegraph` tri-state (0 spawns)**: compares `.codegraph/` / `.codegraph-wsl/` DB mtime against both HEAD commit timestamp and `.git/HEAD` mtime (`ready`, `stale`, `present (status unknown)`, `none in worktree (main repo indexed)`, or `none`; omitted in non-git dirs).
-   - **Deep toolchain, `docs:`, polyglot & meta-workspace discovery**: falls back to `gitRoot` for manifests (`Cargo.toml` workspaces up to 64 KB + crate name/`edition`/`rust-version`, `pyproject.toml` name/`uv`/`poetry`/`pdm`/`hatch`/`requires-python`, `pnpm`/`bun`/`yarn`/`npm` with prioritized canonical scripts, `Makefile` with 1-level `include` and multi-target rules, `justfile` recipes, `mise.toml` `[tasks]`/`[tools]`, `.github/workflows/`), detects `docs/adr/`, `docs/decisions/`, and `decisions/`, adds 1-level subdir language fallback for polyglot monorepos without root manifests, and switches non-git multi-repo directories / `>50`-dir containers to dedicated 0-spawn pure-Go summaries.
-   - **Host-aware delta, cache-safe lifecycle & compact subagents**: `--agent claude` skips `git status` (and `git log` when no `.codegraph/` exists) since native `# gitStatus` refreshes on `startup`/`SubagentStart`/`/compact`; Codex/OpenCode hide preloaded `AGENTS.md`; `SessionStart` skips `resume`/`fork` to preserve prompt caches; `--compact` (`≤ 500 B`, 1-level tree) targets independent subagent hooks on Claude Code, Cursor, and Qwen Code (and is intentionally omitted on Codex CLI to preserve ~40K sibling-to-sibling subagent prefix-cache sharing).
+   - **Deep toolchain, quality-gate, continuity & polyglot discovery**: falls back to `gitRoot` for manifests (`Cargo.toml` workspaces up to 64 KB + crate name/`edition`/`rust-version`, `pyproject.toml` name/`uv`/`poetry`/`pdm`/`hatch`/`requires-python`/`.venv`/`pytest`/`ruff`/`mypy`/`pyright`, `pnpm`/`bun`/`yarn`/`npm` with prioritized canonical scripts, JVM/C++/Bazel/Ruby/Elixir/PHP/Swift, `Makefile` with 1-level `include` and multi-target rules, `justfile` recipes, `Taskfile.yml` tasks, `mise.toml` `[tasks]`/`[tools]`, `turbo`/`nx`, commit gates `lefthook`/`pre-commit`/`husky`, env/container hints `flake.nix`/`devbox`/`direnv`/`compose`/`devcontainer`, `.github/workflows/`), detects `docs/adr/`, `docs/decisions/`, `decisions/`, and session continuity/SDD pointers (`HANDOFF.md`, `claude-progress.txt`, `PROGRESS.md`, `.beads/`, `openspec/`, `.planning/`, `.specify/`, `.claude/plans/`), adds 1-level subdir language fallback for polyglot monorepos, and switches non-git multi-repo directories / `>50`-dir containers to dedicated 0-spawn pure-Go summaries.
+   - **Host-aware delta, post-compaction refresh, cache-safe lifecycle & compact subagents**: `--agent claude` skips `git status` (and `git log` when no `.codegraph/` exists) since native `# gitStatus` refreshes on `startup`/`SubagentStart`/`/compact`; Codex/OpenCode hide preloaded `AGENTS.md` and Gemini hides `GEMINI.md`; `SessionStart` skips `resume`/`fork` across both `source` and `trigger` fields to preserve prompt caches; `source: "compact"` (or `--post-compact`) switches to a post-compaction refresh header with a 1-level tree prioritizing live git/dirty/handoff state; `--compact` (`≤ 500 B`, 1-level tree, plus optional `--skip-agent-types`) targets independent subagent hooks on Claude Code, Cursor, and Qwen Code (and is intentionally omitted on Codex CLI to preserve ~40K sibling-to-sibling subagent prefix-cache sharing).
 2. **Minimal 2-tool Stdio MCP server for Antigravity (`agent-fast mcp`)** — exposes only **`batch_search`** (up to 20 concurrent `text`/`regex`/`glob`/`fuzzy`/read-only `git` queries with **stat-first `git diff`/`show` compaction** so large diffs always keep a per-file `(+A/-D)` index under the `≤ 8.8 KB` inline cap) and **`apply_edits`** (atomic or `bestEffort` multi-file/multi-hunk edits + inline `verify` running with an **enriched user `PATH`**). Both schemas stay under `1,280 B` (`eager: true`, 0 B schema growth in v0.2), amortizing Antigravity's per-call serial checks while leaving single commands to `rtk` and structural queries to `codegraph`.
 
 ### What stays native (by design)
@@ -46,7 +46,7 @@ If you already use a CLI toolkit like [`agent-ready`](https://github.com/Dankosi
 Downloads the prebuilt static binary for your platform, verifies its **SHA-256** digest against `SHA256SUMS` (fails closed on mismatch), and atomically installs to `~/.local/bin/agent-fast` without `sudo`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Dankosik/agent-fast/v0.3.1/install.sh | AGENT_FAST_VERSION=v0.3.1 bash
+curl -fsSL https://raw.githubusercontent.com/Dankosik/agent-fast/v0.4.0/install.sh | AGENT_FAST_VERSION=v0.4.0 bash
 ```
 
 Optional overrides: `AGENT_FAST_BIN_DIR=/custom/bin` (or `--bin-dir`), `--dry-run`, and `GITHUB_TOKEN` (sent strictly to `api.github.com` when resolving latest).
@@ -54,15 +54,15 @@ Optional overrides: `AGENT_FAST_BIN_DIR=/custom/bin` (or `--bin-dir`), `--dry-ru
 ### 2. Go install (requires Go >= 1.24, zero external modules)
 
 ```bash
-go install github.com/Dankosik/agent-fast/cmd/agent-fast@v0.3.1
+go install github.com/Dankosik/agent-fast/cmd/agent-fast@v0.4.0
 ```
 
 ### 3. Manual GitHub Releases download
 
-Download `agent-fast-v0.3.1-<os>-<arch>.tar.gz` and `SHA256SUMS` from the [`v0.3.1` release](https://github.com/Dankosik/agent-fast/releases/tag/v0.3.1):
+Download `agent-fast-v0.4.0-<os>-<arch>.tar.gz` and `SHA256SUMS` from the [`v0.4.0` release](https://github.com/Dankosik/agent-fast/releases/tag/v0.4.0):
 
 ```bash
-TAG=v0.3.1
+TAG=v0.4.0
 OS=darwin   # or linux
 ARCH=arm64  # or amd64
 ARCHIVE="agent-fast-${TAG}-${OS}-${ARCH}.tar.gz"
@@ -117,10 +117,11 @@ On feature branches and linked worktrees, `git:` automatically adds `wt:` and `v
 | **Codex CLI** | `SessionStart` only (+ Trust Gate) | `~/.codex/hooks.json` | Omitted (preserves ~40K sibling cache) | `agent-fast hook-config --agent codex` |
 | **Google Antigravity** | `SessionStart` + 2 eager MCP tools | `~/.gemini/config/plugins/agent-fast` | — | `agent-fast install-plugin` |
 | **Cursor** | `sessionStart` + `subagentStart` | `~/.cursor/hooks.json` | `--compact` (`≤ 500 B`) | `agent-fast hook-config --agent cursor` |
-| **OpenCode** | Zero-dep dual v1/v2 ESM plugin (`.js`) | `~/.config/opencode/plugins/agent-fast-snapshot.js` | LRU cached per session (compaction-aware) | `agent-fast hook-config --agent opencode` |
-| **Qwen Code** | `SessionStart` + `SubagentStart` (ms timeout) | `~/.qwen/settings.json` | `--compact` (`≤ 500 B`) | `agent-fast hook-config --agent qwen` |
+| **Gemini CLI** | `SessionStart` (`startup\|clear`, ms timeout) | `~/.gemini/settings.json` | — | `agent-fast hook-config --agent gemini` |
+| **OpenCode** | Zero-dep dual v1/v2 ESM plugin (`.js`) | `~/.config/opencode/plugins/agent-fast-snapshot.js` | LRU cached per session (compaction-aware + context push) | `agent-fast hook-config --agent opencode` |
+| **Qwen Code** | `SessionStart` (`startup\|clear\|compact`) + `SubagentStart` (ms timeout) | `~/.qwen/settings.json` | `--compact` (`≤ 500 B`) | `agent-fast hook-config --agent qwen` |
 
-### Claude Code, Codex CLI, Cursor, and Qwen Code (snapshot hooks — no MCP needed)
+### Claude Code, Codex CLI, Cursor, Gemini CLI, and Qwen Code (snapshot hooks — no MCP needed)
 
 Generate ready-to-merge hook JSON for your agent:
 
@@ -128,7 +129,8 @@ Generate ready-to-merge hook JSON for your agent:
 agent-fast hook-config --agent claude   # SessionStart (startup|clear|compact) + compact SubagentStart → merge into ~/.claude/settings.json
 agent-fast hook-config --agent codex    # SessionStart only (preserves ~40K sibling subagent prefix cache) → merge into ~/.codex/hooks.json
 agent-fast hook-config --agent cursor   # sessionStart + compact subagentStart → merge into ~/.cursor/hooks.json
-agent-fast hook-config --agent qwen     # SessionStart + compact SubagentStart (ms timeouts) → merge into ~/.qwen/settings.json
+agent-fast hook-config --agent gemini   # SessionStart (startup|clear, ms timeout) → merge into ~/.gemini/settings.json
+agent-fast hook-config --agent qwen     # SessionStart (startup|clear|compact) + compact SubagentStart (ms timeouts) → merge into ~/.qwen/settings.json
 ```
 
 Pass `--subagent` (with `claude`, `cursor`, or `qwen`) if you only need the compact `SubagentStart`/`subagentStart` snippet.
@@ -169,8 +171,15 @@ agent-fast version
 # Inspect the full workspace snapshot for the current repository
 agent-fast snapshot --agent plain --cwd .
 
+# Inspect the post-compaction refresh or tree-free ultra-minimal snapshot
+agent-fast snapshot --agent plain --cwd . --post-compact
+agent-fast snapshot --agent plain --cwd . --no-tree
+
 # Inspect the compact (<=500 B, 1-level tree) subagent snapshot
 agent-fast snapshot --agent plain --cwd . --compact
+
+# Audit snapshot latency, determinism, and installed agent hooks (read-only)
+agent-fast doctor --cwd .
 
 # Run concurrent searches from the CLI (useful for scripts & subagents)
 agent-fast search --cwd . --text "SessionStart" --glob "**/*.go" --git "status --short"
@@ -202,6 +211,7 @@ Measured with `hyperfine --warmup 3` on Apple Silicon (`darwin/arm64`) for live 
 - **Strict read-only `git` in `batch_search`**: runs `git` directly (never `sh -c`) with an explicit allowlist of read-only subcommands (`status`, `diff`, `log`, `show`, `branch`, `rev-parse`, `ls-files`, `ls-tree`, `merge-base`, `worktree list`, `stash list`/`show`, `blame`, `shortlog`, `describe`, `tag`, `remote`), passes `--no-ext-diff` on diff/show/log/stash, and blocks mutating or config-injection flags (`-c`, `worktree add/remove/prune`, `stash push/pop/drop`, `branch -D`, `tag <name>`, etc.).
 - **Stat-first diff compaction & enriched `PATH`**: `batch_search` preserves a per-file `(+A/-D)` diff index before truncating over-budget `git diff`/`show` output inside `≤ 8.8 KB`; `batch_search` and `apply_edits.verify` probe `$CARGO_HOME/bin`, `$GOPATH/bin`, and standard user/system bin dirs (`.local/bin`, `.cargo/bin`, `.local/share/mise/shims`, `go/bin` under both `$HOME` and the OS account home, plus `/opt/homebrew/bin`, `/usr/local/bin`) once via `sync.Once` without overriding existing `PATH` precedence, and backfill fallback `CARGO_HOME`/`RUSTUP_HOME` under isolated-`$HOME` profiles when unset.
 - **Safe `apply_edits`**: rejects binary, UTF-16, and invalid UTF-8 files; preserves UTF-8 BOM, CRLF/LF line endings, file permissions, and symlinks; writes atomically via same-directory temp file + rename with full rollback on failure (or per-file commits under `bestEffort: true`); returns closest-line hints on drifted targets.
+- **Prompt-injection sanitization of untrusted repo metadata**: strips Unicode Tags (`U+E0000–U+E007F`), bidi overrides/isolates, zero-width/variation selectors, C0/C1 control characters, ANSI CSI/OSC sequences, embedded line breaks, and XML delimiter brackets (`<`/`>`) from all repo-derived strings (commit subjects, branch names, file/dir paths, worktree names, package/target/script names), strictly allowlists version specs (`requires-python`, Go/Rust versions), and never reads `.env*` secrets or executes repository scripts during `SessionStart`.
 - **No silent `$HOME`/`/` scans**: refuses to scan broad system/home directories (including both `$HOME` and the real OS account home) unless explicitly requested.
 
 ---
@@ -213,7 +223,7 @@ Measured with `hyperfine --warmup 3` on Apple Silicon (`darwin/arm64`) for live 
 Re-run the pinned installer for the new release tag (or `go install github.com/Dankosik/agent-fast/cmd/agent-fast@vX.Y.Z`):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Dankosik/agent-fast/v0.3.1/install.sh | AGENT_FAST_VERSION=v0.3.1 bash
+curl -fsSL https://raw.githubusercontent.com/Dankosik/agent-fast/v0.4.0/install.sh | AGENT_FAST_VERSION=v0.4.0 bash
 ```
 
 If you use Google Antigravity, re-run `agent-fast install-plugin --bin ~/.local/bin/agent-fast` to refresh `plugin.json`, `hooks.json`, and `rules/AGENTS.md`.

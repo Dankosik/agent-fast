@@ -41,9 +41,9 @@ func probeProjectMeta(dir, gitRoot string, agent AgentFormat) projectMetaResult 
 		for sc.Scan() {
 			line := strings.TrimSpace(sc.Text())
 			if strings.HasPrefix(line, "module ") && mod == "" {
-				mod = strings.TrimSpace(strings.TrimPrefix(line, "module "))
+				mod = sanitizeRepoText(strings.TrimPrefix(line, "module "), 80)
 			} else if strings.HasPrefix(line, "go ") && goVer == "" {
-				goVer = strings.TrimSpace(strings.TrimPrefix(line, "go "))
+				goVer = sanitizeVersionSpec(strings.TrimPrefix(line, "go "), 16)
 			}
 			if mod != "" && goVer != "" {
 				break
@@ -70,10 +70,13 @@ func probeProjectMeta(dir, gitRoot string, agent AgentFormat) projectMetaResult 
 		res.langLines = append(res.langLines, nodeLine)
 	}
 
-	// 4. Python (pyproject.toml + lockfile/tool PM + requires-python)
+	// 4. Python (pyproject.toml + lockfile/tool PM + requires-python + .venv/tools)
 	if pyLine := probePythonMeta(searchDirs); pyLine != "" {
 		res.langLines = append(res.langLines, pyLine)
 	}
+
+	// 4a. Additional major ecosystems (0 spawns, emitted only when present).
+	res.langLines = append(res.langLines, probeExtraLanguages(searchDirs)...)
 
 	// 4b. 1-level polyglot monorepo fallback when root has no language manifests.
 	if len(res.langLines) == 0 {
@@ -169,26 +172,26 @@ func parseCargoToml(text string) cargoTomlMeta {
 						switch key {
 						case "name":
 							if res.pkgName == "" {
-								res.pkgName = val
+								res.pkgName = sanitizeRepoText(val, 48)
 							}
 						case "edition":
 							if res.edition == "" {
-								res.edition = val
+								res.edition = sanitizeVersionSpec(val, 16)
 							}
 						case "rust-version":
 							if res.rustVersion == "" {
-								res.rustVersion = val
+								res.rustVersion = sanitizeVersionSpec(val, 16)
 							}
 						}
 					case "workspace.package":
 						switch key {
 						case "edition":
 							if res.wsEdition == "" {
-								res.wsEdition = val
+								res.wsEdition = sanitizeVersionSpec(val, 16)
 							}
 						case "rust-version":
 							if res.wsRustVersion == "" {
-								res.wsRustVersion = val
+								res.wsRustVersion = sanitizeVersionSpec(val, 16)
 							}
 						}
 					}
@@ -213,7 +216,9 @@ func parseCargoToml(text string) cargoTomlMeta {
 				val = m[2]
 			}
 			if val != "" {
-				res.members = append(res.members, val)
+				if clean := sanitizeRepoText(val, 48); clean != "" {
+					res.members = append(res.members, clean)
+				}
 			}
 		}
 	}
@@ -300,6 +305,7 @@ type pyprojectMeta struct {
 	name           string
 	requiresPython string
 	toolPM         string
+	devTools       []string
 }
 
 func probePythonMeta(searchDirs []string) string {
@@ -330,6 +336,17 @@ func probePythonMeta(searchDirs []string) string {
 	if meta.requiresPython != "" {
 		details = append(details, meta.requiresPython)
 	}
+	if dirExistsInDirs(searchDirs, ".venv") {
+		details = append(details, ".venv")
+	} else if dirExistsInDirs(searchDirs, "venv") {
+		details = append(details, "venv")
+	}
+	for i, dt := range meta.devTools {
+		if i >= 2 {
+			break
+		}
+		details = append(details, dt)
+	}
 
 	if meta.name != "" {
 		if len(details) > 0 {
@@ -338,13 +355,14 @@ func probePythonMeta(searchDirs []string) string {
 		return fmt.Sprintf("python: %s", meta.name)
 	}
 	if pm != "" {
-		if meta.requiresPython != "" {
-			return fmt.Sprintf("python: %s (%s)", pm, meta.requiresPython)
+		rest := details[1:]
+		if len(rest) > 0 {
+			return fmt.Sprintf("python: %s (%s)", pm, strings.Join(rest, ", "))
 		}
 		return fmt.Sprintf("python: %s", pm)
 	}
-	if meta.requiresPython != "" {
-		return fmt.Sprintf("python: pyproject.toml (%s)", meta.requiresPython)
+	if len(details) > 0 {
+		return fmt.Sprintf("python: pyproject.toml (%s)", strings.Join(details, ", "))
 	}
 	return "python: pyproject.toml"
 }
@@ -356,6 +374,7 @@ func parsePyprojectToml(text string) pyprojectMeta {
 	tripleQuote := ""
 	var poetryName, poetryPython string
 	var hasUV, hasPoetry, hasPDM, hasHatch bool
+	var hasPytest, hasRuff, hasMypy, hasPyright bool
 
 	for sc.Scan() {
 		rawLine := sc.Text()
@@ -379,6 +398,14 @@ func parsePyprojectToml(text string) pyprojectMeta {
 				hasPDM = true
 			case sec == "tool.hatch" || strings.HasPrefix(sec, "tool.hatch."):
 				hasHatch = true
+			case sec == "tool.pytest" || strings.HasPrefix(sec, "tool.pytest."):
+				hasPytest = true
+			case sec == "tool.ruff" || strings.HasPrefix(sec, "tool.ruff."):
+				hasRuff = true
+			case sec == "tool.mypy" || strings.HasPrefix(sec, "tool.mypy."):
+				hasMypy = true
+			case sec == "tool.pyright" || strings.HasPrefix(sec, "tool.pyright.") || sec == "tool.basedpyright" || strings.HasPrefix(sec, "tool.basedpyright."):
+				hasPyright = true
 			}
 			continue
 		}
@@ -394,20 +421,20 @@ func parsePyprojectToml(text string) pyprojectMeta {
 					switch key {
 					case "name":
 						if res.name == "" {
-							res.name = val
+							res.name = sanitizeRepoText(val, 48)
 						}
 					case "requires-python":
 						if res.requiresPython == "" {
-							res.requiresPython = val
+							res.requiresPython = sanitizeVersionSpec(val, 24)
 						}
 					}
 				case "tool.poetry":
 					if key == "name" && poetryName == "" {
-						poetryName = val
+						poetryName = sanitizeRepoText(val, 48)
 					}
 				case "tool.poetry.dependencies":
 					if key == "python" && poetryPython == "" {
-						poetryPython = val
+						poetryPython = sanitizeVersionSpec(val, 24)
 					}
 				}
 			}
@@ -434,7 +461,51 @@ func parsePyprojectToml(text string) pyprojectMeta {
 	if res.requiresPython == "" {
 		res.requiresPython = poetryPython
 	}
+	if hasPytest {
+		res.devTools = append(res.devTools, "pytest")
+	}
+	if hasRuff {
+		res.devTools = append(res.devTools, "ruff")
+	}
+	if hasMypy {
+		res.devTools = append(res.devTools, "mypy")
+	}
+	if hasPyright {
+		res.devTools = append(res.devTools, "pyright")
+	}
 	return res
+}
+
+func probeExtraLanguages(searchDirs []string) []string {
+	var out []string
+	switch {
+	case fileExistsInDirs(searchDirs, "pom.xml"):
+		out = append(out, "jvm: maven")
+	case fileExistsInDirs(searchDirs, "build.gradle.kts") || fileExistsInDirs(searchDirs, "build.gradle"):
+		out = append(out, "jvm: gradle")
+	}
+	switch {
+	case fileExistsInDirs(searchDirs, "CMakeLists.txt"):
+		out = append(out, "cpp: cmake")
+	case fileExistsInDirs(searchDirs, "meson.build"):
+		out = append(out, "cpp: meson")
+	}
+	if fileExistsInDirs(searchDirs, "MODULE.bazel") || fileExistsInDirs(searchDirs, "WORKSPACE.bazel") || fileExistsInDirs(searchDirs, "WORKSPACE") {
+		out = append(out, "bazel: workspace")
+	}
+	if fileExistsInDirs(searchDirs, "Gemfile") {
+		out = append(out, "ruby: bundler")
+	}
+	if fileExistsInDirs(searchDirs, "mix.exs") {
+		out = append(out, "elixir: mix")
+	}
+	if fileExistsInDirs(searchDirs, "composer.json") {
+		out = append(out, "php: composer")
+	}
+	if fileExistsInDirs(searchDirs, "Package.swift") {
+		out = append(out, "swift: spm")
+	}
+	return out
 }
 
 func stripTOMLComment(line string) string {
@@ -532,11 +603,22 @@ func probeNodeMeta(searchDirs []string) string {
 
 	if len(pkg.Scripts) > 0 {
 		names := make([]string, 0, len(pkg.Scripts))
+		seen := make(map[string]struct{}, len(pkg.Scripts))
 		for k := range pkg.Scripts {
-			names = append(names, k)
+			clean := sanitizeRepoText(k, 40)
+			if clean == "" {
+				continue
+			}
+			if _, dup := seen[clean]; dup {
+				continue
+			}
+			seen[clean] = struct{}{}
+			names = append(names, clean)
 		}
-		sort.Strings(names)
-		return fmt.Sprintf("node: %s | scripts: %s", pmLabel, formatLimitedNames(names, 8))
+		if len(names) > 0 {
+			sort.Strings(names)
+			return fmt.Sprintf("node: %s | scripts: %s", pmLabel, formatLimitedNames(names, 8))
+		}
 	}
 	return fmt.Sprintf("node: %s", pmLabel)
 }
@@ -583,10 +665,17 @@ func probeToolsMeta(searchDirs []string) string {
 		}
 	}
 
-	if fileExistsInDirs(searchDirs, "Taskfile.yml") {
-		items = append(items, "Taskfile.yml")
-	} else if fileExistsInDirs(searchDirs, "Taskfile.yaml") {
-		items = append(items, "Taskfile.yaml")
+	if taskRaw, taskName, ok := readFirstNamed(searchDirs, []string{"Taskfile.yml", "Taskfile.yaml"}, 65536); ok {
+		tasks, extra := parseTaskfileTasks(taskRaw, 6)
+		if len(tasks) > 0 {
+			if extra > 0 {
+				items = append(items, fmt.Sprintf("%s (%s, +%d)", taskName, strings.Join(tasks, ", "), extra))
+			} else {
+				items = append(items, fmt.Sprintf("%s (%s)", taskName, strings.Join(tasks, ", ")))
+			}
+		} else {
+			items = append(items, taskName)
+		}
 	}
 
 	if raw, makeDir, err := readFirstSmallFile(searchDirs, "Makefile", 98304); err == nil {
@@ -600,6 +689,38 @@ func probeToolsMeta(searchDirs []string) string {
 		} else {
 			items = append(items, "Makefile")
 		}
+	}
+
+	if fileExistsInDirs(searchDirs, "turbo.json") {
+		items = append(items, "turbo")
+	}
+	if fileExistsInDirs(searchDirs, "nx.json") {
+		items = append(items, "nx")
+	}
+	if fileExistsInDirs(searchDirs, "lefthook.yml") || fileExistsInDirs(searchDirs, ".lefthook.yml") {
+		items = append(items, "lefthook")
+	}
+	if fileExistsInDirs(searchDirs, ".pre-commit-config.yaml") {
+		items = append(items, "pre-commit")
+	}
+	if countDirItems(searchDirs, ".husky") > 0 {
+		items = append(items, "husky")
+	}
+	if fileExistsInDirs(searchDirs, "flake.nix") {
+		items = append(items, "flake.nix")
+	}
+	if fileExistsInDirs(searchDirs, "devbox.json") {
+		items = append(items, "devbox")
+	}
+	if fileExistsInDirs(searchDirs, ".envrc") {
+		items = append(items, "direnv")
+	}
+	if fileExistsInDirs(searchDirs, "compose.yaml") || fileExistsInDirs(searchDirs, "compose.yml") ||
+		fileExistsInDirs(searchDirs, "docker-compose.yml") || fileExistsInDirs(searchDirs, "docker-compose.yaml") {
+		items = append(items, "compose")
+	}
+	if fileExistsInDirs(searchDirs, filepath.Join(".devcontainer", "devcontainer.json")) {
+		items = append(items, "devcontainer")
 	}
 
 	if wfCount := countCIWorkflows(searchDirs); wfCount > 0 {
@@ -669,6 +790,16 @@ func probeDocsMeta(searchDirs []string, agent AgentFormat) string {
 			items = append(items, "CLAUDE.md")
 		}
 	}
+	if agent != AgentGemini {
+		if fileExistsInDirs(searchDirs, "GEMINI.md") {
+			items = append(items, "GEMINI.md")
+		}
+	}
+	for _, handoffFile := range []string{"HANDOFF.md", "claude-progress.txt", "PROGRESS.md"} {
+		if fileExistsInDirs(searchDirs, handoffFile) {
+			items = append(items, handoffFile)
+		}
+	}
 
 	if n := countDirItems(searchDirs, "docs"); n > 0 {
 		var subTags []string
@@ -687,15 +818,25 @@ func probeDocsMeta(searchDirs []string, agent AgentFormat) string {
 	docDirs := []struct {
 		parts []string
 		label string
+		bare  bool
 	}{
-		{[]string{"decisions"}, "decisions/"},
-		{[]string{"plans"}, "plans/"},
-		{[]string{"specs"}, "specs/"},
-		{[]string{".agents", "skills"}, ".agents/skills/"},
+		{[]string{"decisions"}, "decisions/", false},
+		{[]string{"plans"}, "plans/", false},
+		{[]string{"specs"}, "specs/", false},
+		{[]string{"openspec"}, "openspec/", false},
+		{[]string{".planning"}, ".planning/", false},
+		{[]string{".specify"}, ".specify/", false},
+		{[]string{".claude", "plans"}, ".claude/plans/", false},
+		{[]string{".beads"}, ".beads/", true},
+		{[]string{".agents", "skills"}, ".agents/skills/", false},
 	}
 	for _, dd := range docDirs {
 		if n := countDirItems(searchDirs, dd.parts...); n > 0 {
-			items = append(items, fmt.Sprintf("%s (%d)", dd.label, n))
+			if dd.bare {
+				items = append(items, dd.label)
+			} else {
+				items = append(items, fmt.Sprintf("%s (%d)", dd.label, n))
+			}
 		}
 	}
 
@@ -708,6 +849,16 @@ func probeDocsMeta(searchDirs []string, agent AgentFormat) string {
 func fileExistsInDirs(dirs []string, name string) bool {
 	_, ok := findFirstRegularFile(dirs, name)
 	return ok
+}
+
+func dirExistsInDirs(dirs []string, name string) bool {
+	for _, d := range dirs {
+		p := filepath.Join(d, name)
+		if st, err := os.Stat(p); err == nil && st.IsDir() {
+			return true
+		}
+	}
+	return false
 }
 
 func findFirstRegularFile(dirs []string, name string) (string, bool) {

@@ -209,10 +209,12 @@ func probeTree(ctx context.Context, dir string, compact bool) treeInfo {
 		if isIgnoredRootFile(name) {
 			continue
 		}
-		if name == "README.md" || name == "AGENTS.md" || name == "CLAUDE.md" {
+		if name == "README.md" || name == "AGENTS.md" || name == "CLAUDE.md" || name == "GEMINI.md" {
 			continue
 		}
-		filteredFiles = append(filteredFiles, name)
+		if safe := sanitizeRepoText(name, 80); safe != "" {
+			filteredFiles = append(filteredFiles, safe)
+		}
 	}
 
 	sort.Strings(regularDirs)
@@ -227,10 +229,14 @@ func probeTree(ctx context.Context, dir string, compact bool) treeInfo {
 	if compact {
 		// Compact mode: 1-level tree only (0 subdirectory ReadDir calls), non-dot first.
 		for _, name := range regularDirs {
-			info.dirs = append(info.dirs, treeDirEntry{name: name})
+			if safe := sanitizeRepoText(name, 64); safe != "" {
+				info.dirs = append(info.dirs, treeDirEntry{name: safe})
+			}
 		}
 		for _, name := range dotDirs {
-			info.dirs = append(info.dirs, treeDirEntry{name: name})
+			if safe := sanitizeRepoText(name, 64); safe != "" {
+				info.dirs = append(info.dirs, treeDirEntry{name: safe})
+			}
 		}
 		return info
 	}
@@ -243,9 +249,11 @@ func probeTree(ctx context.Context, dir string, compact bool) treeInfo {
 	var dirsToProbe []string
 	if len(dotDirs) > 2 && len(regularDirs) > 0 {
 		dirsToProbe = regularDirs
-		info.dotDirs = make([]string, len(dotDirs))
-		for i, d := range dotDirs {
-			info.dotDirs[i] = d + "/"
+		info.dotDirs = make([]string, 0, len(dotDirs))
+		for _, d := range dotDirs {
+			if safe := sanitizeRepoText(d, 64); safe != "" {
+				info.dotDirs = append(info.dotDirs, safe+"/")
+			}
 		}
 	} else {
 		dirsToProbe = make([]string, 0, len(regularDirs)+len(dotDirs))
@@ -262,9 +270,13 @@ func probeTree(ctx context.Context, dir string, compact bool) treeInfo {
 			info.omittedDirs += probeLimit - i
 			break
 		}
-		name := dirsToProbe[i]
-		td := treeDirEntry{name: name}
-		childRoot := filepath.Join(dir, name)
+		rawName := dirsToProbe[i]
+		safeName := sanitizeRepoText(rawName, 64)
+		if safeName == "" {
+			continue
+		}
+		td := treeDirEntry{name: safeName}
+		childRoot := filepath.Join(dir, rawName)
 
 		children, err := os.ReadDir(childRoot)
 		if err == nil && len(children) > 0 {
@@ -292,7 +304,10 @@ func probeTree(ctx context.Context, dir string, compact bool) treeInfo {
 				return compareNamesNonDotFirst(items[a].name, items[b].name)
 			})
 			for _, it := range items {
-				label := it.name
+				label := sanitizeRepoText(it.name, 64)
+				if label == "" {
+					continue
+				}
 				if it.isDir {
 					label += "/"
 				}
@@ -630,6 +645,8 @@ func dedupeTreeWithMeta(info treeInfo, metaDocs string) treeInfo {
 	omitDocDirs := make(map[string]struct{})
 	hasCI := false
 	hasAgentSkills := false
+	hasClaudePlans := false
+	hasDevcontainer := false
 
 	for _, line := range strings.Split(metaDocs, "\n") {
 		switch {
@@ -644,6 +661,25 @@ func dedupeTreeWithMeta(info treeInfo, metaDocs string) treeInfo {
 			}
 		case strings.HasPrefix(line, "python: ") && !strings.HasPrefix(line, "python: subdirs ["):
 			omitFiles["pyproject.toml"] = struct{}{}
+		case strings.HasPrefix(line, "jvm: ") && !strings.HasPrefix(line, "jvm: subdirs ["):
+			omitFiles["pom.xml"] = struct{}{}
+			omitFiles["build.gradle"] = struct{}{}
+			omitFiles["build.gradle.kts"] = struct{}{}
+		case strings.HasPrefix(line, "cpp: ") && !strings.HasPrefix(line, "cpp: subdirs ["):
+			omitFiles["CMakeLists.txt"] = struct{}{}
+			omitFiles["meson.build"] = struct{}{}
+		case strings.HasPrefix(line, "bazel: "):
+			omitFiles["MODULE.bazel"] = struct{}{}
+			omitFiles["WORKSPACE.bazel"] = struct{}{}
+			omitFiles["WORKSPACE"] = struct{}{}
+		case strings.HasPrefix(line, "ruby: ") && !strings.HasPrefix(line, "ruby: subdirs ["):
+			omitFiles["Gemfile"] = struct{}{}
+		case strings.HasPrefix(line, "elixir: ") && !strings.HasPrefix(line, "elixir: subdirs ["):
+			omitFiles["mix.exs"] = struct{}{}
+		case strings.HasPrefix(line, "php: ") && !strings.HasPrefix(line, "php: subdirs ["):
+			omitFiles["composer.json"] = struct{}{}
+		case strings.HasPrefix(line, "swift: ") && !strings.HasPrefix(line, "swift: subdirs ["):
+			omitFiles["Package.swift"] = struct{}{}
 		case strings.HasPrefix(line, "tools: "):
 			val := strings.TrimPrefix(line, "tools: ")
 			for _, tok := range splitTopLevelCSV(val) {
@@ -664,6 +700,28 @@ func dedupeTreeWithMeta(info treeInfo, metaDocs string) treeInfo {
 					omitFiles["Taskfile.yaml"] = struct{}{}
 				case "Makefile":
 					omitFiles["Makefile"] = struct{}{}
+				case "turbo":
+					omitFiles["turbo.json"] = struct{}{}
+				case "nx":
+					omitFiles["nx.json"] = struct{}{}
+				case "lefthook":
+					omitFiles["lefthook.yml"] = struct{}{}
+					omitFiles[".lefthook.yml"] = struct{}{}
+				case "pre-commit":
+					omitFiles[".pre-commit-config.yaml"] = struct{}{}
+				case "flake.nix":
+					omitFiles["flake.nix"] = struct{}{}
+				case "devbox":
+					omitFiles["devbox.json"] = struct{}{}
+				case "direnv":
+					omitFiles[".envrc"] = struct{}{}
+				case "compose":
+					omitFiles["compose.yaml"] = struct{}{}
+					omitFiles["compose.yml"] = struct{}{}
+					omitFiles["docker-compose.yml"] = struct{}{}
+					omitFiles["docker-compose.yaml"] = struct{}{}
+				case "devcontainer":
+					hasDevcontainer = true
 				case "ci":
 					hasCI = true
 				}
@@ -672,6 +730,12 @@ func dedupeTreeWithMeta(info treeInfo, metaDocs string) treeInfo {
 			val := strings.TrimPrefix(line, "docs: ")
 			for _, tok := range splitTopLevelCSV(val) {
 				switch toolItemHead(tok) {
+				case "HANDOFF.md":
+					omitFiles["HANDOFF.md"] = struct{}{}
+				case "claude-progress.txt":
+					omitFiles["claude-progress.txt"] = struct{}{}
+				case "PROGRESS.md":
+					omitFiles["PROGRESS.md"] = struct{}{}
 				case "docs/":
 					omitDocDirs["docs"] = struct{}{}
 				case "decisions/":
@@ -680,6 +744,16 @@ func dedupeTreeWithMeta(info treeInfo, metaDocs string) treeInfo {
 					omitDocDirs["plans"] = struct{}{}
 				case "specs/":
 					omitDocDirs["specs"] = struct{}{}
+				case "openspec/":
+					omitDocDirs["openspec"] = struct{}{}
+				case ".planning/":
+					omitDocDirs[".planning"] = struct{}{}
+				case ".specify/":
+					omitDocDirs[".specify"] = struct{}{}
+				case ".beads/":
+					omitDocDirs[".beads"] = struct{}{}
+				case ".claude/plans/":
+					hasClaudePlans = true
 				case ".agents/skills/":
 					hasAgentSkills = true
 				}
@@ -698,7 +772,7 @@ func dedupeTreeWithMeta(info treeInfo, metaDocs string) treeInfo {
 		out.files = filtered
 	}
 
-	if len(info.dirs) > 0 && (hasCI || hasAgentSkills || len(omitDocDirs) > 0) {
+	if len(info.dirs) > 0 && (hasCI || hasAgentSkills || hasClaudePlans || hasDevcontainer || len(omitDocDirs) > 0) {
 		nonDocDirs := make([]treeDirEntry, 0, len(info.dirs))
 		docDirs := make([]treeDirEntry, 0, len(omitDocDirs))
 		for _, d := range info.dirs {
@@ -706,6 +780,12 @@ func dedupeTreeWithMeta(info treeInfo, metaDocs string) treeInfo {
 				continue
 			}
 			if hasAgentSkills && d.name == ".agents" && isSingleChildDir(d, "skills/") {
+				continue
+			}
+			if hasClaudePlans && d.name == ".claude" && isSingleChildDir(d, "plans/") {
+				continue
+			}
+			if hasDevcontainer && d.name == ".devcontainer" && isSingleChildDir(d, "devcontainer.json") {
 				continue
 			}
 			if _, isDoc := omitDocDirs[d.name]; isDoc {
@@ -719,6 +799,18 @@ func dedupeTreeWithMeta(info treeInfo, metaDocs string) treeInfo {
 		} else {
 			out.dirs = docDirs
 		}
+	}
+
+	if len(info.dotDirs) > 0 && len(omitDocDirs) > 0 {
+		filteredDots := make([]string, 0, len(info.dotDirs))
+		for _, dd := range info.dotDirs {
+			raw := strings.TrimSuffix(dd, "/")
+			if _, drop := omitDocDirs[raw]; drop {
+				continue
+			}
+			filteredDots = append(filteredDots, dd)
+		}
+		out.dotDirs = filteredDots
 	}
 
 	return out

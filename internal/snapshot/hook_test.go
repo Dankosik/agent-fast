@@ -133,6 +133,8 @@ func TestParseAgentFormatAndHookOutputContracts(t *testing.T) {
 		{"claude-code", AgentClaude, true},
 		{"codex", AgentCodex, true},
 		{"cursor", AgentCursor, true},
+		{"gemini", AgentGemini, true},
+		{"gemini-cli", AgentGemini, true},
 		{"opencode", AgentOpenCode, true},
 		{"open-code", AgentOpenCode, true},
 		{"qwen", AgentQwen, true},
@@ -201,6 +203,23 @@ func TestParseAgentFormatAndHookOutputContracts(t *testing.T) {
 				}
 				if m.HookSpecificOutput.HookEventName != "SessionStart" || m.HookSpecificOutput.AdditionalContext != "hello" {
 					t.Fatalf("unexpected codex payload: %s", raw)
+				}
+			},
+		},
+		{
+			agent: AgentGemini,
+			check: func(t *testing.T, raw string) {
+				var m struct {
+					HookSpecificOutput struct {
+						HookEventName     string `json:"hookEventName"`
+						AdditionalContext string `json:"additionalContext"`
+					} `json:"hookSpecificOutput"`
+				}
+				if err := json.Unmarshal([]byte(raw), &m); err != nil {
+					t.Fatal(err)
+				}
+				if m.HookSpecificOutput.HookEventName != "SessionStart" || m.HookSpecificOutput.AdditionalContext != "hello" {
+					t.Fatalf("unexpected gemini payload: %s", raw)
 				}
 			},
 		},
@@ -294,21 +313,39 @@ func TestHookResumeForkFilterDetectAgentAndFastPlainStdin(t *testing.T) {
 	dir := t.TempDir()
 	writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/hooktest\n\ngo 1.24\n")
 
-	// 1. source=resume and source=fork must fail-open empty to preserve prompt cache.
+	// 1. source=resume/fork and trigger=resume/fork must fail-open empty to preserve prompt cache.
 	for _, src := range []string{"resume", "fork"} {
 		payload := fmt.Sprintf(`{"cwd":%q,"session_id":"s1","hook_event_name":"SessionStart","source":%q}`, dir, src)
 		got := RunHook(context.Background(), strings.NewReader(payload), AgentClaude, "", DefaultOptions())
 		if got != "{}\n" {
 			t.Fatalf("source=%s expected empty fail-open '{}\\n', got %q", src, got)
 		}
-	}
-	// source=startup and source=compact must emit a snapshot.
-	for _, src := range []string{"startup", "compact"} {
-		payload := fmt.Sprintf(`{"cwd":%q,"session_id":"s1","hook_event_name":"SessionStart","source":%q}`, dir, src)
-		got := RunHook(context.Background(), strings.NewReader(payload), AgentCodex, "", DefaultOptions())
-		if !strings.Contains(got, "Workspace Snapshot") {
-			t.Fatalf("source=%s expected snapshot, got %q", src, got)
+		trigPayload := fmt.Sprintf(`{"projectDir":%q,"sessionId":"s1","hookEventName":"SessionStart","trigger":%q}`, dir, src)
+		gotTrig := RunHook(context.Background(), strings.NewReader(trigPayload), AgentGemini, "", DefaultOptions())
+		if gotTrig != "{}\n" {
+			t.Fatalf("trigger=%s expected empty fail-open '{}\\n', got %q", src, gotTrig)
 		}
+	}
+	// source=startup emits session-start header; source=compact emits post-compaction header.
+	startupPayload := fmt.Sprintf(`{"cwd":%q,"session_id":"s1","hook_event_name":"SessionStart","source":"startup"}`, dir)
+	if got := RunHook(context.Background(), strings.NewReader(startupPayload), AgentCodex, "", DefaultOptions()); !strings.Contains(got, "[Workspace Snapshot (at session start)]") {
+		t.Fatalf("source=startup expected session-start snapshot, got %q", got)
+	}
+	compactPayload := fmt.Sprintf(`{"cwd":%q,"session_id":"s1","hook_event_name":"SessionStart","source":"compact"}`, dir)
+	if got := RunHook(context.Background(), strings.NewReader(compactPayload), AgentCodex, "", DefaultOptions()); !strings.Contains(got, "[Workspace Snapshot (after compaction)]") {
+		t.Fatalf("source=compact expected post-compaction snapshot, got %q", got)
+	}
+	// SubagentStart SkipAgentTypes filters matching agent_type (case-insensitive) while keeping others.
+	skipOpts := DefaultOptions()
+	skipOpts.Compact = true
+	skipOpts.SkipAgentTypes = []string{"Bash", "Quick"}
+	skipPayload := fmt.Sprintf(`{"cwd":%q,"session_id":"s1","hook_event_name":"SubagentStart","agent_type":"bash"}`, dir)
+	if got := RunHook(context.Background(), strings.NewReader(skipPayload), AgentClaude, "", skipOpts); got != "{}\n" {
+		t.Fatalf("expected SkipAgentTypes to skip bash subagent, got %q", got)
+	}
+	keepPayload := fmt.Sprintf(`{"cwd":%q,"session_id":"s1","hook_event_name":"SubagentStart","agent_type":"Explore"}`, dir)
+	if got := RunHook(context.Background(), strings.NewReader(keepPayload), AgentClaude, "", skipOpts); !strings.Contains(got, "Workspace Snapshot") {
+		t.Fatalf("expected non-skipped agent_type Explore to emit snapshot, got %q", got)
 	}
 
 	// 2. DetectAgent must not misclassify Codex/Qwen/generic snake_case payloads as AgentClaude.
@@ -321,6 +358,8 @@ func TestHookResumeForkFilterDetectAgentAndFastPlainStdin(t *testing.T) {
 		{"agy", HookPayload{ConversationID: "c1"}, AgentAgy},
 		{"codex-transcript", HookPayload{SessionID: "s1", TranscriptPath: "/Users/me/.codex/sessions/x.jsonl"}, AgentCodex},
 		{"qwen-transcript", HookPayload{SessionID: "s1", TranscriptPath: "/Users/me/.qwen/chats/x.json"}, AgentQwen},
+		{"gemini-project-dir", HookPayload{ProjectDir: "/tmp/proj", SessionIDCamel: "s1", HookEventName: "SessionStart", Trigger: "startup"}, AgentGemini},
+		{"gemini-transcript", HookPayload{SessionID: "s1", TranscriptPath: "/Users/me/.gemini/tmp/x.json"}, AgentGemini},
 		{"claude-transcript", HookPayload{SessionID: "s1", TranscriptPath: "/Users/me/.claude/projects/x.jsonl"}, AgentClaude},
 		{"claude-perm-mode", HookPayload{SessionID: "s1", PermissionMode: "default"}, AgentClaude},
 		{"generic-snake", HookPayload{SessionID: "s1", HookEventNameSnake: "SessionStart"}, AgentQwen},

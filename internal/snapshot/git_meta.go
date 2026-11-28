@@ -2,9 +2,11 @@ package snapshot
 
 import (
 	"bufio"
+	"bytes"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -36,6 +38,9 @@ type gitMeta struct {
 	isUnborn      bool
 	baseRef       string
 	defaultBranch string
+	opState       string
+	stashCount    int
+	hasJJ         bool
 }
 
 func (m *gitMeta) isOnDefaultBranch() bool {
@@ -76,8 +81,9 @@ func inspectGitMeta(absDir string) *gitMeta {
 		gitRoot: gitRoot,
 	}
 	if rel, err := filepath.Rel(gitRoot, absDir); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
-		meta.subpath = filepath.ToSlash(rel)
+		meta.subpath = sanitizeRepoText(filepath.ToSlash(rel), 80)
 	}
+	meta.hasJJ = hasJujutsuDir(gitRoot)
 
 	dotGit := filepath.Join(gitRoot, ".git")
 	st, err := os.Stat(dotGit)
@@ -122,11 +128,96 @@ func inspectGitMeta(absDir string) *gitMeta {
 		meta.headMtimeNano = hst.ModTime().UnixNano()
 	}
 	meta.headBranch, meta.headRef, meta.headDetached = parseGitHeadFull(headPath)
+	meta.headBranch = sanitizeRepoText(meta.headBranch, 64)
 	meta.baseRef, meta.defaultBranch, meta.headSHA = resolveRefsPureGo(meta.gitDir, meta.commonGitDir, meta.headRef, meta.headDetached)
+	meta.baseRef = sanitizeRepoText(meta.baseRef, 64)
+	meta.defaultBranch = sanitizeRepoText(meta.defaultBranch, 64)
 	if meta.headBranch != "" && meta.headSHA == "" && !hasReftableStorage(meta.commonGitDir) {
 		meta.isUnborn = true
 	}
+	meta.opState = detectGitOpState(meta.gitDir)
+	meta.stashCount = countGitStashes(meta.commonGitDir)
 	return meta
+}
+
+func hasJujutsuDir(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	st, err := os.Stat(filepath.Join(dir, ".jj"))
+	return err == nil && st.IsDir()
+}
+
+func detectGitOpState(gitDir string) string {
+	if gitDir == "" {
+		return ""
+	}
+	if st, err := os.Stat(filepath.Join(gitDir, "rebase-merge")); err == nil && st.IsDir() {
+		if step := readGitStepProgress(filepath.Join(gitDir, "rebase-merge"), "msgnum", "end"); step != "" {
+			return "REBASING " + step
+		}
+		return "REBASING"
+	}
+	if st, err := os.Stat(filepath.Join(gitDir, "rebase-apply")); err == nil && st.IsDir() {
+		label := "AM"
+		if _, err := os.Stat(filepath.Join(gitDir, "rebase-apply", "rebasing")); err == nil {
+			label = "REBASING"
+		}
+		if step := readGitStepProgress(filepath.Join(gitDir, "rebase-apply"), "next", "last"); step != "" {
+			return label + " " + step
+		}
+		return label
+	}
+	for _, check := range []struct {
+		file  string
+		label string
+	}{
+		{"MERGE_HEAD", "MERGING"},
+		{"CHERRY_PICK_HEAD", "CHERRY-PICKING"},
+		{"REVERT_HEAD", "REVERTING"},
+		{"BISECT_LOG", "BISECTING"},
+	} {
+		if _, err := os.Stat(filepath.Join(gitDir, check.file)); err == nil {
+			return check.label
+		}
+	}
+	return ""
+}
+
+func readGitStepProgress(dir, curFile, endFile string) string {
+	curRaw, err1 := readSmallFile(filepath.Join(dir, curFile), 32)
+	endRaw, err2 := readSmallFile(filepath.Join(dir, endFile), 32)
+	if err1 != nil || err2 != nil {
+		return ""
+	}
+	cur, err1 := strconv.Atoi(strings.TrimSpace(string(curRaw)))
+	end, err2 := strconv.Atoi(strings.TrimSpace(string(endRaw)))
+	if err1 != nil || err2 != nil || cur <= 0 || end <= 0 || cur > end {
+		return ""
+	}
+	return strconv.Itoa(cur) + "/" + strconv.Itoa(end)
+}
+
+func countGitStashes(commonGitDir string) int {
+	if commonGitDir == "" {
+		return 0
+	}
+	if raw, err := readSmallFile(filepath.Join(commonGitDir, "logs", "refs", "stash"), 128*1024); err == nil {
+		count := 0
+		sc := bufio.NewScanner(bytes.NewReader(raw))
+		for sc.Scan() {
+			if strings.TrimSpace(sc.Text()) != "" {
+				count++
+			}
+		}
+		if count > 0 {
+			return count
+		}
+	}
+	if st, err := os.Stat(filepath.Join(commonGitDir, "refs", "stash")); err == nil && !st.IsDir() {
+		return 1
+	}
+	return 0
 }
 
 func hasReftableStorage(commonGitDir string) bool {
@@ -245,9 +336,9 @@ func listGitWorktrees(meta *gitMeta) (list []worktreeInfo, overflow int) {
 		if st, err := os.Stat(mainPath); err == nil && st.IsDir() {
 			mb, md := parseGitHead(filepath.Join(commonGitDir, "HEAD"))
 			mainWT = &worktreeInfo{
-				name:      filepath.Base(mainPath),
+				name:      sanitizeRepoText(filepath.Base(mainPath), 64),
 				path:      mainPath,
-				branch:    formatHeadLabel(mb, md),
+				branch:    sanitizeRepoText(formatHeadLabel(mb, md), 64),
 				isCurrent: matchesCurrent(mainPath),
 				isMain:    true,
 			}
@@ -261,9 +352,9 @@ func listGitWorktrees(meta *gitMeta) (list []worktreeInfo, overflow int) {
 			return []worktreeInfo{*mainWT}, len(dirEntries)
 		}
 		cur := worktreeInfo{
-			name:      filepath.Base(currentGitRoot),
+			name:      sanitizeRepoText(filepath.Base(currentGitRoot), 64),
 			path:      currentGitRoot,
-			branch:    formatHeadLabel(meta.headBranch, meta.headDetached),
+			branch:    sanitizeRepoText(formatHeadLabel(meta.headBranch, meta.headDetached), 64),
 			isCurrent: true,
 			isMain:    false,
 		}
@@ -301,9 +392,9 @@ func listGitWorktrees(meta *gitMeta) (list []worktreeInfo, overflow int) {
 		}
 		wb, wd := parseGitHead(filepath.Join(metaDir, "HEAD"))
 		list = append(list, worktreeInfo{
-			name:      filepath.Base(wtPath),
+			name:      sanitizeRepoText(filepath.Base(wtPath), 64),
 			path:      wtPath,
-			branch:    formatHeadLabel(wb, wd),
+			branch:    sanitizeRepoText(formatHeadLabel(wb, wd), 64),
 			isCurrent: matchesCurrent(wtPath),
 			isMain:    false,
 		})

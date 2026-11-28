@@ -49,6 +49,7 @@ type gitProbeResult struct {
 	upstreamGone     bool
 	headSHA          string
 	headCommitTime   int64
+	conflictCount    int
 	dirty            []string
 	commits          []commitEntry
 	worktrees        []worktreeInfo
@@ -164,14 +165,28 @@ func probeGit(ctx context.Context, dir string, meta *gitMeta, hasCodeGraphDB boo
 	if needStatus && statusErr == nil && statusOut != "" {
 		res.statusOK = true
 		lines := strings.Split(strings.TrimRight(statusOut, "\r\n"), "\n")
+		var conflicts []string
+		var others []string
 		for _, line := range lines {
 			if strings.HasPrefix(line, "## ") {
 				res.branch, res.upstreamAhead, res.upstreamBehind, res.upstreamGone = parseStatusBranch(line[3:])
+				res.branch = sanitizeRepoText(res.branch, 64)
 				continue
 			}
 			if strings.TrimSpace(line) != "" {
-				res.dirty = append(res.dirty, formatDirtyEntry(line))
+				entry := formatDirtyEntry(line)
+				if isConflictPorcelainLine(line) {
+					conflicts = append(conflicts, entry)
+				} else {
+					others = append(others, entry)
+				}
 			}
+		}
+		res.conflictCount = len(conflicts)
+		if len(conflicts) > 0 {
+			res.dirty = append(conflicts, others...)
+		} else {
+			res.dirty = others
 		}
 	}
 
@@ -213,10 +228,10 @@ func probeGit(ctx context.Context, dir string, meta *gitMeta, hasCodeGraphDB boo
 			if len(parts) < 4 {
 				continue
 			}
-			sha := strings.TrimSpace(parts[0])
+			sha := sanitizeRepoText(parts[0], 16)
 			ts, _ := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
 			parents := strings.TrimSpace(parts[2])
-			subject := strings.TrimSpace(parts[3])
+			subject := sanitizeRepoText(parts[3], 96)
 			if !gotHead {
 				res.headSHA = sha
 				res.headCommitTime = ts
@@ -290,14 +305,41 @@ func parseStatusBranch(body string) (branch string, ahead int, behind int, gone 
 	return strings.TrimSpace(body), ahead, behind, gone
 }
 
+func isConflictPorcelainLine(line string) bool {
+	if len(line) < 2 {
+		return false
+	}
+	switch line[:2] {
+	case "UU", "AA", "DD", "AU", "UA", "DU", "UD":
+		return true
+	default:
+		return false
+	}
+}
+
 func formatDirtyEntry(line string) string {
 	if len(line) < 4 {
-		return strings.TrimSpace(line)
+		return sanitizeRepoText(line, 120)
 	}
-	xy := strings.TrimSpace(line[:2])
-	path := strings.TrimSpace(line[3:])
+	xy := sanitizeRepoText(line[:2], 4)
+	rawPath := strings.TrimSpace(line[3:])
+	var path string
+	if arrow := strings.Index(rawPath, " -> "); arrow >= 0 {
+		left := sanitizeRepoText(rawPath[:arrow], 80)
+		right := sanitizeRepoText(rawPath[arrow+4:], 80)
+		if left != "" && right != "" {
+			path = left + " -> " + right
+		} else {
+			path = sanitizeRepoText(rawPath, 120)
+		}
+	} else {
+		path = sanitizeRepoText(rawPath, 120)
+	}
 	if xy == "" {
 		return path
+	}
+	if path == "" {
+		return xy
 	}
 	return xy + " " + path
 }

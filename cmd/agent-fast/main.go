@@ -20,7 +20,7 @@ import (
 )
 
 // Version is set at build time via -ldflags "-X main.Version=vX.Y.Z".
-var Version = "0.3.1-dev"
+var Version = "0.4.0-dev"
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -43,6 +43,8 @@ func run(args []string) int {
 		return cmdEdit(args[1:])
 	case "hook-config":
 		return cmdHookConfig(args[1:])
+	case "doctor":
+		return cmdDoctor(args[1:])
 	case "install-plugin":
 		return cmdInstallPlugin(args[1:])
 	case "version", "-v", "--version":
@@ -62,7 +64,7 @@ func printUsage() {
 	fmt.Print(`agent-fast — Fast cross-agent SessionStart/SubagentStart snapshot + minimal batch MCP for Antigravity
 
 Usage:
-  agent-fast snapshot [--agent auto|agy|claude|codex|cursor|opencode|qwen|plain] [--cwd dir] [--max-bytes 1500] [--compact]
+  agent-fast snapshot [--agent auto|agy|claude|codex|cursor|gemini|opencode|qwen|plain] [--cwd dir] [--max-bytes 1500] [--compact] [--post-compact] [--no-tree] [--skip-agent-types list]
       Run as a SessionStart/SubagentStart hook (reads stdin JSON non-blockingly, always fails open).
 
   agent-fast mcp [--tools batch_search,apply_edits] [--schema-compat standard|minimal]
@@ -74,8 +76,11 @@ Usage:
   agent-fast edit [--cwd dir] [--dry-run] [--best-effort] [--verify cmd]
       Apply atomic/bestEffort multi-file JSON edits read from stdin.
 
-  agent-fast hook-config [--agent agy|claude|codex|cursor|opencode|qwen] [--bin path] [--subagent]
+  agent-fast hook-config [--agent agy|claude|codex|cursor|gemini|opencode|qwen] [--bin path] [--subagent]
       Print a ready-to-merge hook JSON snippet (or zero-dep ESM plugin for opencode).
+
+  agent-fast doctor [--cwd dir]
+      Verify snapshot health, latency, determinism, and installed agent hooks (read-only).
 
   agent-fast install-plugin [--target dir] [--bin path] [--tools batch_search,apply_edits]
       Install the lightweight Antigravity plugin (default: ~/.gemini/config/plugins/agent-fast).
@@ -96,14 +101,17 @@ func cmdSnapshot(args []string) int {
 func runSnapshot(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("snapshot", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	agentRaw := fs.String("agent", "auto", "Target agent format: auto|agy|claude|codex|cursor|opencode|qwen|plain")
+	agentRaw := fs.String("agent", "auto", "Target agent format: auto|agy|claude|codex|cursor|gemini|opencode|qwen|plain")
 	cwdFlag := fs.String("cwd", "", "Workspace directory override")
 	maxBytes := fs.Int("max-bytes", budget.DefaultSnapshotMaxBytes, "Maximum UTF-8 bytes")
 	compactFlag := fs.Bool("compact", false, "Emit compact subagent snapshot (default 500 B, 1-level tree)")
+	postCompactFlag := fs.Bool("post-compact", false, "Emit post-compaction refresh snapshot (prioritizes live git/handoff state, 1-level tree)")
+	noTreeFlag := fs.Bool("no-tree", false, "Omit tree: section for ultra-minimal state and tooling snapshots")
+	skipAgentTypesRaw := fs.String("skip-agent-types", "", "Comma-separated SubagentStart agent_type names to skip")
 	if err := fs.Parse(args); err != nil {
 		// Fail open for hook safety unless explicitly asking for help.
 		if errors.Is(err, flag.ErrHelp) {
-			fmt.Fprintln(stderr, "Usage: agent-fast snapshot [--agent auto|agy|claude|codex|cursor|opencode|qwen|plain] [--cwd dir] [--max-bytes 1500] [--compact]")
+			fmt.Fprintln(stderr, "Usage: agent-fast snapshot [--agent auto|agy|claude|codex|cursor|gemini|opencode|qwen|plain] [--cwd dir] [--max-bytes 1500] [--compact] [--post-compact] [--no-tree] [--skip-agent-types list]")
 			return 0
 		}
 		fmt.Fprint(stdout, "{}\n")
@@ -126,6 +134,15 @@ func runSnapshot(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	opts := snapshot.DefaultOptions()
 	opts.Agent = agentFmt
 	opts.Compact = *compactFlag
+	opts.PostCompact = *postCompactFlag
+	opts.NoTree = *noTreeFlag
+	if rawSkip := strings.TrimSpace(*skipAgentTypesRaw); rawSkip != "" {
+		for _, tok := range strings.Split(rawSkip, ",") {
+			if t := strings.TrimSpace(tok); t != "" {
+				opts.SkipAgentTypes = append(opts.SkipAgentTypes, t)
+			}
+		}
+	}
 	if maxBytesSet && *maxBytes > 0 {
 		opts.MaxBytes = *maxBytes
 	}

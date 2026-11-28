@@ -45,9 +45,12 @@ func probeSecondaryRoots(ctx context.Context, dirs []string, gitTimeout time.Dur
 }
 
 func probeOneSecondaryRoot(ctx context.Context, dir string, timeout time.Duration) string {
-	name := filepath.Base(dir)
+	name := sanitizeRepoText(filepath.Base(dir), 64)
 	meta := inspectGitMeta(dir)
 	if meta == nil {
+		if hasJujutsuDir(dir) {
+			return fmt.Sprintf("%s (jj)", name)
+		}
 		return name
 	}
 
@@ -55,7 +58,7 @@ func probeOneSecondaryRoot(ctx context.Context, dir string, timeout time.Duratio
 	defer cancel()
 	statusOut, err := runGit(subCtx, dir, "status", "--porcelain=v1", "-b", "--untracked-files=normal")
 	if err != nil || statusOut == "" {
-		br := formatHeadLabel(meta.headBranch, meta.headDetached)
+		br := sanitizeRepoText(formatHeadLabel(meta.headBranch, meta.headDetached), 48)
 		return fmt.Sprintf("%s (%s)", name, br)
 	}
 
@@ -64,6 +67,7 @@ func probeOneSecondaryRoot(ctx context.Context, dir string, timeout time.Duratio
 	for _, line := range strings.Split(strings.TrimRight(statusOut, "\r\n"), "\n") {
 		if strings.HasPrefix(line, "## ") {
 			branch, _, _, _ = parseStatusBranch(line[3:])
+			branch = sanitizeRepoText(branch, 48)
 			continue
 		}
 		if strings.TrimSpace(line) != "" {
@@ -71,7 +75,7 @@ func probeOneSecondaryRoot(ctx context.Context, dir string, timeout time.Duratio
 		}
 	}
 	if branch == "" {
-		branch = formatHeadLabel(meta.headBranch, meta.headDetached)
+		branch = sanitizeRepoText(formatHeadLabel(meta.headBranch, meta.headDetached), 48)
 	}
 	if dirtyCount == 0 {
 		return fmt.Sprintf("%s (%s, clean)", name, branch)

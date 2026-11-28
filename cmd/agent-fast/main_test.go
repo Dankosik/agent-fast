@@ -141,6 +141,22 @@ func TestCmdSnapshotCompactAndAgents(t *testing.T) {
 		t.Fatalf("expected non-empty snapshot for plain mode with empty piped stdin, got %q", pipedPlain.String())
 	}
 
+	// --no-tree omits tree: section and --post-compact switches header + 1-level tree.
+	var noTreeOut bytes.Buffer
+	if code := runSnapshot([]string{"--agent", "plain", "--cwd", dir, "--no-tree"}, nil, &noTreeOut, &errBuf); code != 0 {
+		t.Fatalf("no-tree snapshot exit %d", code)
+	}
+	if strings.Contains(noTreeOut.String(), "\ntree:") {
+		t.Fatalf("--no-tree must omit tree: section:\n%s", noTreeOut.String())
+	}
+	var pcOut bytes.Buffer
+	if code := runSnapshot([]string{"--agent", "plain", "--cwd", dir, "--post-compact"}, nil, &pcOut, &errBuf); code != 0 {
+		t.Fatalf("post-compact snapshot exit %d", code)
+	}
+	if !strings.HasPrefix(pcOut.String(), "[Workspace Snapshot (after compaction)]") {
+		t.Fatalf("expected post-compaction header, got:\n%s", pcOut.String())
+	}
+
 	// Fail open on invalid flags or unknown agent.
 	for _, badArgs := range [][]string{{"--unknown-flag"}, {"--agent", "nonexistent"}} {
 		var badOut bytes.Buffer

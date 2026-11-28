@@ -259,7 +259,9 @@ func extractMakeRuleTargets(line string) []string {
 		if strings.HasPrefix(f, ".") || strings.HasPrefix(f, "_") || !makeTargetTokRe.MatchString(f) {
 			return nil
 		}
-		out = append(out, f)
+		if clean := sanitizeRepoText(f, 40); clean != "" {
+			out = append(out, clean)
+		}
 	}
 	return out
 }
@@ -332,6 +334,10 @@ func parseJustfileRecipes(raw []byte, maxRecipes int) (shown []string, extra int
 		isPriv := nextPrivate || strings.HasPrefix(name, "_")
 		nextPrivate = false
 		if isPriv {
+			continue
+		}
+		name = sanitizeRepoText(name, 40)
+		if name == "" {
 			continue
 		}
 		if _, ok := seen[name]; ok {
@@ -515,4 +521,156 @@ func hasUnquotedSingleColon(s string) bool {
 		}
 	}
 	return false
+}
+
+// ---------------------------------------------------------------------------
+// Taskfile.yml / Taskfile.yaml task parser (pure Go, zero deps)
+// ---------------------------------------------------------------------------
+
+func parseTaskfileTasks(raw []byte, maxTasks int) (shown []string, extra int) {
+	sc := bufio.NewScanner(bytes.NewReader(raw))
+	inTasks := false
+	taskIndent := -1
+	var tasks []string
+	seen := make(map[string]struct{})
+	lastIdx := -1
+	inBlockScalar := false
+	blockIndent := -1
+
+	for sc.Scan() {
+		line := sc.Text()
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		indent := countLeadingSpaces(line)
+
+		if inBlockScalar {
+			if indent > blockIndent {
+				continue
+			}
+			inBlockScalar = false
+			blockIndent = -1
+		}
+
+		if indent == 0 {
+			if trimmed == "tasks:" || strings.HasPrefix(trimmed, "tasks: #") || strings.HasPrefix(trimmed, "tasks:\t#") {
+				inTasks = true
+				taskIndent = -1
+				lastIdx = -1
+				continue
+			}
+			if inTasks {
+				break
+			}
+			continue
+		}
+		if !inTasks {
+			continue
+		}
+
+		if taskIndent < 0 {
+			taskIndent = indent
+		}
+
+		if indent == taskIndent {
+			colon := indexUnquotedChar(trimmed, ':')
+			if colon <= 0 {
+				continue
+			}
+			key := strings.TrimSpace(trimmed[:colon])
+			key = unquoteTOMLKey(key)
+			key = sanitizeRepoText(key, 40)
+			if key == "" || strings.HasPrefix(key, "_") || strings.ContainsAny(key, " \t") {
+				lastIdx = -1
+				continue
+			}
+			if _, dup := seen[key]; dup {
+				lastIdx = -1
+				continue
+			}
+			seen[key] = struct{}{}
+			tasks = append(tasks, key)
+			lastIdx = len(tasks) - 1
+			val := strings.TrimSpace(stripYAMLInlineComment(trimmed[colon+1:]))
+			if val == "|" || val == ">" || strings.HasPrefix(val, "|-") || strings.HasPrefix(val, ">-") || strings.HasPrefix(val, "|+") || strings.HasPrefix(val, ">+") {
+				inBlockScalar = true
+				blockIndent = indent
+			}
+			continue
+		}
+
+		if indent > taskIndent {
+			if lastIdx >= 0 && lastIdx < len(tasks) {
+				if isYAMLInternalTrue(trimmed) {
+					delete(seen, tasks[lastIdx])
+					tasks = append(tasks[:lastIdx], tasks[lastIdx+1:]...)
+					lastIdx = -1
+				}
+			}
+			if colon := indexUnquotedChar(trimmed, ':'); colon > 0 {
+				val := strings.TrimSpace(stripYAMLInlineComment(trimmed[colon+1:]))
+				if val == "|" || val == ">" || strings.HasPrefix(val, "|-") || strings.HasPrefix(val, ">-") || strings.HasPrefix(val, "|+") || strings.HasPrefix(val, ">+") {
+					inBlockScalar = true
+					blockIndent = indent
+				}
+			}
+		}
+	}
+
+	var filtered []string
+	for _, t := range tasks {
+		if t == "default" {
+			continue
+		}
+		filtered = append(filtered, t)
+	}
+	if len(filtered) == 0 {
+		return nil, 0
+	}
+	return prioritizeNames(filtered, maxTasks)
+}
+
+func countLeadingSpaces(s string) int {
+	n := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == ' ' {
+			n++
+		} else if s[i] == '\t' {
+			n += 2
+		} else {
+			break
+		}
+	}
+	return n
+}
+
+func stripYAMLInlineComment(s string) string {
+	inDouble := false
+	inSingle := false
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '"':
+			if !inSingle {
+				inDouble = !inDouble
+			}
+		case '\'':
+			if !inDouble {
+				inSingle = !inSingle
+			}
+		case '#':
+			if !inDouble && !inSingle && (i == 0 || s[i-1] == ' ' || s[i-1] == '\t') {
+				return s[:i]
+			}
+		}
+	}
+	return s
+}
+
+func isYAMLInternalTrue(trimmed string) bool {
+	if !strings.HasPrefix(trimmed, "internal:") {
+		return false
+	}
+	val := strings.TrimSpace(stripYAMLInlineComment(strings.TrimPrefix(trimmed, "internal:")))
+	return strings.EqualFold(val, "true")
 }

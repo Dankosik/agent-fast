@@ -18,11 +18,14 @@ const DefaultCompactMaxBytes = 500
 
 // Options controls snapshot generation budgets, timeouts, and host-specific formatting.
 type Options struct {
-	MaxBytes    int
-	GitTimeout  time.Duration
-	ScanTimeout time.Duration
-	Agent       AgentFormat
-	Compact     bool
+	MaxBytes       int
+	GitTimeout     time.Duration
+	ScanTimeout    time.Duration
+	Agent          AgentFormat
+	Compact        bool
+	PostCompact    bool
+	NoTree         bool
+	SkipAgentTypes []string
 }
 
 // DefaultOptions returns fast, cache-friendly defaults for SessionStart hooks.
@@ -142,7 +145,8 @@ func BuildMulti(ctx context.Context, workspaceDirs []string, opts Options) strin
 
 	// Non-git directories may be multi-repo meta-workspaces (e.g. ~/Projects/bitrina)
 	// or large containers (>50 dirs). Handle them in pure Go with 0 git spawns.
-	if gMeta == nil {
+	// Standalone Jujutsu (.jj/) repositories flow through the standard pipeline.
+	if gMeta == nil && !hasJujutsuDir(primaryDir) {
 		if wsOut, ok := tryBuildNonGitWorkspace(primaryDir, getAlso, opts); ok {
 			return wsOut
 		}
@@ -151,6 +155,8 @@ func BuildMulti(ctx context.Context, workspaceDirs []string, opts Options) strin
 	// Pre-check CodeGraph DB presence (0 spawns) so probeGit skips `git log`
 	// whenever commits are omitted (--agent claude / --compact) and no DB exists.
 	cgFound, cgMtime, cgMtimeNano, cgMainIndexed := probeCodeGraphDB(primaryDir, gMeta)
+
+	compactTree := opts.Compact || opts.PostCompact
 
 	wg.Add(3)
 	go func() {
@@ -165,9 +171,12 @@ func BuildMulti(ctx context.Context, workspaceDirs []string, opts Options) strin
 
 	go func() {
 		defer wg.Done()
+		if opts.NoTree {
+			return
+		}
 		scanCtx, cancel := context.WithTimeout(ctx, opts.ScanTimeout)
 		defer cancel()
-		treeRes = probeTree(scanCtx, primaryDir, opts.Compact)
+		treeRes = probeTree(scanCtx, primaryDir, compactTree)
 	}()
 
 	go func() {
@@ -245,6 +254,13 @@ func assembleSnapshot(
 		} else {
 			gitCap = 519
 		}
+		if opts.PostCompact {
+			if opts.Agent == AgentClaude {
+				gitCap = 360
+			} else {
+				gitCap = 600
+			}
+		}
 		metaCap = 379
 	} else {
 		if opts.Agent == AgentClaude {
@@ -286,8 +302,8 @@ func assembleSnapshot(
 	treeRes = dedupeTreeWithMeta(treeRes, metaDocs)
 
 	treeSection := ""
-	if treeBudget > 0 {
-		treeSection = formatTree(treeRes, treeBudget, opts.Compact)
+	if !opts.NoTree && treeBudget > 0 {
+		treeSection = formatTree(treeRes, treeBudget, opts.Compact || opts.PostCompact)
 	}
 
 	// If tree used less than its budget (or became empty) and alsoLine was trimmed, try expanding alsoLine.

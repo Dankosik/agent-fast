@@ -10,11 +10,16 @@ import (
 )
 
 func formatHeaderGit(primaryDir string, g gitProbeResult, opts Options, capBytes int) string {
-	name := filepath.Base(primaryDir)
+	name := sanitizeRepoText(filepath.Base(primaryDir), 64)
 	if g.meta != nil && g.meta.subpath != "" && g.meta.gitRoot != "" {
-		name = fmt.Sprintf("%s (%s)", filepath.Base(g.meta.gitRoot), g.meta.subpath)
+		rootName := sanitizeRepoText(filepath.Base(g.meta.gitRoot), 64)
+		name = fmt.Sprintf("%s (%s)", rootName, sanitizeRepoText(g.meta.subpath, 64))
 	}
-	header := fmt.Sprintf("[Workspace Snapshot (at session start)] %s", name)
+	headerPrefix := "[Workspace Snapshot (at session start)]"
+	if opts.PostCompact {
+		headerPrefix = "[Workspace Snapshot (after compaction)]"
+	}
+	header := fmt.Sprintf("%s %s", headerPrefix, name)
 	if len(header) > capBytes {
 		return budget.SliceUTF8Bytes(header, capBytes)
 	}
@@ -35,6 +40,9 @@ func formatHeaderGit(primaryDir string, g gitProbeResult, opts Options, capBytes
 	}
 
 	if g.meta == nil {
+		if hasJujutsuDir(primaryDir) {
+			appendLine("vcs: jj")
+		}
 		return strings.Join(lines, "\n")
 	}
 
@@ -57,6 +65,12 @@ func formatHeaderGit(primaryDir string, g gitProbeResult, opts Options, capBytes
 			shaPart = " @" + g.headSHA
 		}
 		var statusParts []string
+		if g.meta.opState != "" {
+			statusParts = append(statusParts, g.meta.opState)
+		}
+		if g.meta.hasJJ {
+			statusParts = append(statusParts, "jj")
+		}
 		if g.upstreamGone {
 			statusParts = append(statusParts, "upstream gone")
 		} else if g.upstreamAhead > 0 && g.upstreamBehind > 0 {
@@ -66,12 +80,18 @@ func formatHeaderGit(primaryDir string, g gitProbeResult, opts Options, capBytes
 		} else if g.upstreamBehind > 0 {
 			statusParts = append(statusParts, fmt.Sprintf("upstream -%d", g.upstreamBehind))
 		}
+		if g.conflictCount > 0 {
+			statusParts = append(statusParts, pluralCount(g.conflictCount, "conflict", "conflicts"))
+		}
 		if g.statusOK {
 			if len(g.dirty) == 0 {
 				statusParts = append(statusParts, "clean")
 			} else {
 				statusParts = append(statusParts, fmt.Sprintf("%d dirty", len(g.dirty)))
 			}
+		}
+		if g.meta.stashCount > 0 {
+			statusParts = append(statusParts, pluralCount(g.meta.stashCount, "stash", "stashes"))
 		}
 		paren := strings.Join(statusParts, ", ")
 		gitLine := fmt.Sprintf("git: %s%s", branch, shaPart)
@@ -252,7 +272,7 @@ func disambiguateWorktreeName(name, wtPath string) string {
 	case strings.Contains(slash, "/.claude/worktrees/"):
 		return ".claude/" + name
 	default:
-		parent := filepath.Base(filepath.Dir(wtPath))
+		parent := sanitizeRepoText(filepath.Base(filepath.Dir(wtPath)), 40)
 		if parent != "" && parent != "." && parent != "/" {
 			return parent + "/" + name
 		}

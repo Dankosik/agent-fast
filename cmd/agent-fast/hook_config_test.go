@@ -135,6 +135,36 @@ func TestCmdHookConfigAllAgents(t *testing.T) {
 		}
 	})
 
+	t.Run("gemini", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		if code := runHookConfig([]string{"--agent", "gemini", "--bin", binPath}, &out, &errBuf); code != 0 {
+			t.Fatalf("unexpected exit %d, stderr=%s", code, errBuf.String())
+		}
+		var doc struct {
+			Hooks map[string][]struct {
+				Matcher string `json:"matcher"`
+				Hooks   []struct {
+					Type    string `json:"type"`
+					Command string `json:"command"`
+					Timeout int    `json:"timeout"`
+				} `json:"hooks"`
+			} `json:"hooks"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatalf("invalid gemini JSON: %v\n%s", err, out.String())
+		}
+		sess := doc.Hooks["SessionStart"]
+		if len(sess) != 1 || len(sess[0].Hooks) != 1 {
+			t.Fatalf("expected SessionStart in gemini config:\n%s", out.String())
+		}
+		if sess[0].Matcher != "startup|clear" {
+			t.Fatalf("expected gemini SessionStart matcher='startup|clear', got %q", sess[0].Matcher)
+		}
+		if sess[0].Hooks[0].Command != fmt.Sprintf("%q snapshot --agent gemini", binPath) || sess[0].Hooks[0].Timeout != 5000 {
+			t.Fatalf("unexpected gemini SessionStart hook: %+v", sess[0].Hooks[0])
+		}
+	})
+
 	t.Run("qwen", func(t *testing.T) {
 		var out, errBuf bytes.Buffer
 		if code := runHookConfig([]string{"--agent", "qwen", "--bin", binPath}, &out, &errBuf); code != 0 {
@@ -157,6 +187,9 @@ func TestCmdHookConfigAllAgents(t *testing.T) {
 		sub := doc.Hooks["SubagentStart"]
 		if len(sess) != 1 || len(sess[0].Hooks) != 1 || len(sub) != 1 || len(sub[0].Hooks) != 1 {
 			t.Fatalf("expected SessionStart and SubagentStart in qwen config:\n%s", out.String())
+		}
+		if sess[0].Matcher != "startup|clear|compact" {
+			t.Fatalf("expected qwen SessionStart matcher='startup|clear|compact', got %q", sess[0].Matcher)
 		}
 		if sess[0].Hooks[0].Command != fmt.Sprintf("%q snapshot --agent qwen", binPath) || sess[0].Hooks[0].Timeout != 5000 {
 			t.Fatalf("unexpected qwen SessionStart hook (timeout must be 5000 ms): %+v", sess[0].Hooks[0])
@@ -223,7 +256,7 @@ func TestCmdHookConfigAllAgents(t *testing.T) {
 			}
 		}
 
-		for _, unsupported := range []string{"codex", "agy", "opencode"} {
+		for _, unsupported := range []string{"codex", "agy", "gemini", "opencode"} {
 			var out, errBuf bytes.Buffer
 			if code := runHookConfig([]string{"--agent", unsupported, "--bin", binPath, "--subagent"}, &out, &errBuf); code != 2 {
 				t.Fatalf("%s --subagent expected exit 2, got %d (out=%q err=%q)", unsupported, code, out.String(), errBuf.String())
@@ -355,7 +388,9 @@ const v1Out = { system: [] };
 await v1["experimental.chat.system.transform"]({ sessionID: "v1s" }, v1Out);
 assert.ok(typeof v1Out.system[0] === "string" && v1Out.system[0].startsWith("[Workspace Snapshot (at session start)] demo-run-"));
 const v1First = v1Out.system[0];
-await v1["experimental.session.compacting"]({ sessionID: "v1s" });
+const v1Comp = { context: [] };
+await v1["experimental.session.compacting"]({ sessionID: "v1s" }, v1Comp);
+assert.equal(v1Comp.context.length, 1, "compacting hook should push refreshed snapshot when output.context[] is present");
 const v1Out2 = { system: [] };
 await v1["experimental.chat.system.transform"]({ sessionID: "v1s" }, v1Out2);
 assert.notEqual(v1Out2.system[0], v1First);

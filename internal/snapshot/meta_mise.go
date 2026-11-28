@@ -34,7 +34,7 @@ func parseMiseToml(raw []byte, hasJustfile bool) (kind string, shown []string, e
 	seenTools := make(map[string]struct{})
 
 	addTask := func(name string) {
-		name = unquoteTOMLKey(name)
+		name = sanitizeRepoText(unquoteTOMLKey(name), 40)
 		if name == "" || strings.HasPrefix(name, "_") {
 			return
 		}
@@ -45,7 +45,7 @@ func parseMiseToml(raw []byte, hasJustfile bool) (kind string, shown []string, e
 		tasks = append(tasks, name)
 	}
 	addTool := func(rawKey string) {
-		name := normalizeMiseToolName(rawKey)
+		name := sanitizeRepoText(normalizeMiseToolName(rawKey), 40)
 		if name == "" {
 			return
 		}
@@ -255,23 +255,46 @@ func probeSubdirLanguages(dir string) []string {
 		dirs = dirs[:40]
 	}
 
-	var goDirs, rustDirs, nodeDirs, pyDirs []string
+	var goDirs, rustDirs, nodeDirs, pyDirs, jvmDirs, cppDirs, rubyDirs, elixirDirs, phpDirs, swiftDirs []string
 	hasFile := func(sub, file string) bool {
 		st, err := os.Stat(filepath.Join(dir, sub, file))
 		return err == nil && !st.IsDir()
 	}
 	for _, sub := range dirs {
+		label := sanitizeRepoText(sub, 48)
+		if label == "" {
+			continue
+		}
+		label += "/"
 		if hasFile(sub, "go.mod") {
-			goDirs = append(goDirs, sub+"/")
+			goDirs = append(goDirs, label)
 		}
 		if hasFile(sub, "Cargo.toml") {
-			rustDirs = append(rustDirs, sub+"/")
+			rustDirs = append(rustDirs, label)
 		}
 		if hasFile(sub, "package.json") {
-			nodeDirs = append(nodeDirs, sub+"/")
+			nodeDirs = append(nodeDirs, label)
 		}
 		if hasFile(sub, "pyproject.toml") {
-			pyDirs = append(pyDirs, sub+"/")
+			pyDirs = append(pyDirs, label)
+		}
+		if hasFile(sub, "pom.xml") || hasFile(sub, "build.gradle.kts") || hasFile(sub, "build.gradle") {
+			jvmDirs = append(jvmDirs, label)
+		}
+		if hasFile(sub, "CMakeLists.txt") || hasFile(sub, "meson.build") {
+			cppDirs = append(cppDirs, label)
+		}
+		if hasFile(sub, "Gemfile") {
+			rubyDirs = append(rubyDirs, label)
+		}
+		if hasFile(sub, "mix.exs") {
+			elixirDirs = append(elixirDirs, label)
+		}
+		if hasFile(sub, "composer.json") {
+			phpDirs = append(phpDirs, label)
+		}
+		if hasFile(sub, "Package.swift") {
+			swiftDirs = append(swiftDirs, label)
 		}
 	}
 
@@ -291,5 +314,11 @@ func probeSubdirLanguages(dir string) []string {
 	appendLang("rust", rustDirs)
 	appendLang("node", nodeDirs)
 	appendLang("python", pyDirs)
+	appendLang("jvm", jvmDirs)
+	appendLang("cpp", cppDirs)
+	appendLang("ruby", rubyDirs)
+	appendLang("elixir", elixirDirs)
+	appendLang("php", phpDirs)
+	appendLang("swift", swiftDirs)
 	return lines
 }

@@ -82,14 +82,14 @@ func tryBuildNonGitWorkspace(primaryDir string, getAlso func() ([]string, int), 
 		childPath := filepath.Join(primaryDir, name)
 		st, err := os.Stat(filepath.Join(childPath, ".git"))
 		if err != nil {
-			otherDirs = append(otherDirs, name+"/")
+			otherDirs = append(otherDirs, sanitizeRepoText(name, 64)+"/")
 			continue
 		}
 		if st.IsDir() {
 			br, det := parseGitHead(filepath.Join(childPath, ".git", "HEAD"))
 			repos = append(repos, childRepoEntry{
-				name:   name,
-				branch: formatHeadLabel(br, det),
+				name:   sanitizeRepoText(name, 64),
+				branch: sanitizeRepoText(formatHeadLabel(br, det), 64),
 			})
 		} else {
 			br := ""
@@ -100,8 +100,8 @@ func tryBuildNonGitWorkspace(primaryDir string, getAlso func() ([]string, int), 
 				}
 			}
 			worktrees = append(worktrees, childRepoEntry{
-				name:   name,
-				branch: br,
+				name:   sanitizeRepoText(name, 64),
+				branch: sanitizeRepoText(br, 64),
 			})
 		}
 	}
@@ -121,11 +121,22 @@ func tryBuildNonGitWorkspace(primaryDir string, getAlso func() ([]string, int), 
 func hasRootProjectManifest(rootFiles []string) bool {
 	for _, name := range rootFiles {
 		switch name {
-		case "go.mod", "Cargo.toml", "package.json", "pyproject.toml":
+		case "go.mod", "Cargo.toml", "package.json", "pyproject.toml",
+			"pom.xml", "build.gradle", "build.gradle.kts",
+			"CMakeLists.txt", "meson.build",
+			"MODULE.bazel", "WORKSPACE.bazel", "WORKSPACE",
+			"Gemfile", "mix.exs", "composer.json", "Package.swift":
 			return true
 		}
 	}
 	return false
+}
+
+func snapshotHeaderPrefix(opts Options) string {
+	if opts.PostCompact {
+		return "[Workspace Snapshot (after compaction)]"
+	}
+	return "[Workspace Snapshot (at session start)]"
 }
 
 func formatLargeContainer(primaryDir string, childDirs []string, alsoItems []string, alsoExtra int, opts Options) string {
@@ -141,13 +152,13 @@ func formatLargeContainer(primaryDir string, childDirs []string, alsoItems []str
 			continue
 		}
 		if st.IsDir() {
-			repoNames = append(repoNames, name)
+			repoNames = append(repoNames, sanitizeRepoText(name, 64))
 		} else {
 			wtCount++
 		}
 	}
 
-	header := fmt.Sprintf("[Workspace Snapshot (at session start)] %s (container: %d dirs)", filepath.Base(primaryDir), len(childDirs))
+	header := fmt.Sprintf("%s %s (container: %d dirs)", snapshotHeaderPrefix(opts), sanitizeRepoText(filepath.Base(primaryDir), 64), len(childDirs))
 	lines := []string{header}
 	used := len(header)
 
@@ -189,7 +200,13 @@ func formatLargeContainer(primaryDir string, childDirs []string, alsoItems []str
 			lines = append(lines, sample)
 		}
 	} else if len(childDirs) > 0 && avail >= 16 {
-		if sample := formatCompactCSVLine("dirs: ", childDirs, 12, avail); sample != "" {
+		safeDirs := make([]string, 0, min(12, len(childDirs)))
+		for i := 0; i < len(childDirs) && i < 12; i++ {
+			if s := sanitizeRepoText(childDirs[i], 64); s != "" {
+				safeDirs = append(safeDirs, s)
+			}
+		}
+		if sample := formatCompactCSVLine("dirs: ", safeDirs, 12, avail); sample != "" {
 			lines = append(lines, sample)
 		}
 	}
@@ -223,7 +240,7 @@ func formatMetaWorkspace(
 	if len(worktrees) > 0 {
 		counts = append(counts, pluralCount(len(worktrees), "worktree", "worktrees"))
 	}
-	header := fmt.Sprintf("[Workspace Snapshot (at session start)] %s (multi-repo workspace: %s)", filepath.Base(primaryDir), strings.Join(counts, ", "))
+	header := fmt.Sprintf("%s %s (multi-repo workspace: %s)", snapshotHeaderPrefix(opts), sanitizeRepoText(filepath.Base(primaryDir), 64), strings.Join(counts, ", "))
 	if len(header) > maxBytes {
 		return budget.SliceUTF8Bytes(header, maxBytes)
 	}
@@ -314,7 +331,13 @@ func formatMetaWorkspace(
 
 	if len(rootFiles) > 0 && !opts.Compact {
 		if rem := effectiveCap - used - 1; rem >= 16 {
-			if fl := formatCompactCSVLine("files: ", rootFiles, 10, rem); fl != "" {
+			safeFiles := make([]string, 0, len(rootFiles))
+			for _, f := range rootFiles {
+				if s := sanitizeRepoText(f, 64); s != "" {
+					safeFiles = append(safeFiles, s)
+				}
+			}
+			if fl := formatCompactCSVLine("files: ", safeFiles, 10, rem); fl != "" {
 				lines = append(lines, fl)
 				used += 1 + len(fl)
 			}

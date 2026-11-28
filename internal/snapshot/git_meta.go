@@ -28,10 +28,14 @@ type gitMeta struct {
 	mainWorktree  string
 	isWorktree    bool
 	headBranch    string
+	headRef       string
 	headDetached  string
+	headSHA       string
+	headMtime     int64
+	headMtimeNano int64
+	isUnborn      bool
 	baseRef       string
 	defaultBranch string
-	worktrees     []worktreeInfo
 }
 
 func (m *gitMeta) isOnDefaultBranch() bool {
@@ -39,6 +43,13 @@ func (m *gitMeta) isOnDefaultBranch() bool {
 		return false
 	}
 	return m.headBranch == m.defaultBranch || m.headBranch == m.baseRef
+}
+
+func (m *gitMeta) isFeatureBranch() bool {
+	if m == nil || m.headBranch == "" || m.isUnborn || m.baseRef == "" {
+		return false
+	}
+	return !m.isOnDefaultBranch()
 }
 
 func findGitRoot(dir string) string {
@@ -105,10 +116,25 @@ func inspectGitMeta(absDir string) *gitMeta {
 		}
 	}
 
-	meta.headBranch, meta.headDetached = parseGitHead(filepath.Join(meta.gitDir, "HEAD"))
-	meta.baseRef, meta.defaultBranch = resolveDefaultBaseRef(meta.commonGitDir)
-	meta.worktrees = listGitWorktrees(meta.commonGitDir, meta.gitRoot)
+	headPath := filepath.Join(meta.gitDir, "HEAD")
+	if hst, err := os.Stat(headPath); err == nil {
+		meta.headMtime = hst.ModTime().Unix()
+		meta.headMtimeNano = hst.ModTime().UnixNano()
+	}
+	meta.headBranch, meta.headRef, meta.headDetached = parseGitHeadFull(headPath)
+	meta.baseRef, meta.defaultBranch, meta.headSHA = resolveRefsPureGo(meta.gitDir, meta.commonGitDir, meta.headRef, meta.headDetached)
+	if meta.headBranch != "" && meta.headSHA == "" && !hasReftableStorage(meta.commonGitDir) {
+		meta.isUnborn = true
+	}
 	return meta
+}
+
+func hasReftableStorage(commonGitDir string) bool {
+	if commonGitDir == "" {
+		return false
+	}
+	st, err := os.Stat(filepath.Join(commonGitDir, "reftable"))
+	return err == nil && st.IsDir()
 }
 
 func parseGitDirFile(content, baseDir string) string {
@@ -130,21 +156,41 @@ func parseGitDirFile(content, baseDir string) string {
 }
 
 func parseGitHead(headPath string) (branch string, detachedShort string) {
+	b, _, d := parseGitHeadFull(headPath)
+	return b, d
+}
+
+func parseGitHeadFull(headPath string) (branch string, fullRef string, detachedShort string) {
 	raw, err := readSmallFile(headPath, 512)
 	if err != nil {
-		return "", ""
+		return "", "", ""
 	}
 	s := strings.TrimSpace(string(raw))
 	if strings.HasPrefix(s, "ref: refs/heads/") {
-		return strings.TrimPrefix(s, "ref: refs/heads/"), ""
+		ref := strings.TrimPrefix(s, "ref: ")
+		return strings.TrimPrefix(s, "ref: refs/heads/"), ref, ""
 	}
 	if strings.HasPrefix(s, "ref: ") {
-		return strings.TrimPrefix(s, "ref: "), ""
+		ref := strings.TrimPrefix(s, "ref: ")
+		return ref, ref, ""
 	}
-	if len(s) >= 7 {
-		return "", s[:7]
+	if isHexPrefix(s, 7) {
+		return "", "", s[:7]
 	}
-	return "", ""
+	return "", "", ""
+}
+
+func isHexPrefix(s string, minLen int) bool {
+	if len(s) < minLen {
+		return false
+	}
+	for i := 0; i < minLen; i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
 
 func formatHeadLabel(branch, detached string) string {
@@ -157,35 +203,86 @@ func formatHeadLabel(branch, detached string) string {
 	return "detached"
 }
 
-func listGitWorktrees(commonGitDir, currentGitRoot string) []worktreeInfo {
-	if commonGitDir == "" {
-		return nil
+const maxDetailedWorktrees = 16
+
+func listGitWorktrees(meta *gitMeta) (list []worktreeInfo, overflow int) {
+	if meta == nil || meta.commonGitDir == "" {
+		return nil, 0
 	}
+	commonGitDir := meta.commonGitDir
+	currentGitRoot := meta.gitRoot
 	wtRootDir := filepath.Join(commonGitDir, "worktrees")
 	entries, err := os.ReadDir(wtRootDir)
 	if err != nil || len(entries) == 0 {
-		return nil
+		return nil, 0
 	}
 
-	var list []worktreeInfo
+	dirEntries := make([]os.DirEntry, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() {
+			dirEntries = append(dirEntries, e)
+		}
+	}
+	if len(dirEntries) == 0 {
+		return nil, 0
+	}
+
+	cleanCurrent := filepath.Clean(currentGitRoot)
+	canonCurrent := canonicalPath(currentGitRoot)
+	matchesCurrent := func(p string) bool {
+		if p == "" {
+			return false
+		}
+		if filepath.Clean(p) == cleanCurrent {
+			return true
+		}
+		return canonicalPath(p) == canonCurrent
+	}
+
+	var mainWT *worktreeInfo
 	if filepath.Base(commonGitDir) == ".git" {
 		mainPath := filepath.Dir(commonGitDir)
 		if st, err := os.Stat(mainPath); err == nil && st.IsDir() {
 			mb, md := parseGitHead(filepath.Join(commonGitDir, "HEAD"))
-			list = append(list, worktreeInfo{
+			mainWT = &worktreeInfo{
 				name:      filepath.Base(mainPath),
 				path:      mainPath,
 				branch:    formatHeadLabel(mb, md),
-				isCurrent: samePath(mainPath, currentGitRoot),
+				isCurrent: matchesCurrent(mainPath),
 				isMain:    true,
-			})
+			}
 		}
 	}
 
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
+	// Fast path for repos with many worktrees (>16): avoid hundreds of gitdir
+	// reads, stats, and EvalSymlinks calls by returning current + main + count.
+	if len(dirEntries) > maxDetailedWorktrees {
+		if mainWT != nil && mainWT.isCurrent {
+			return []worktreeInfo{*mainWT}, len(dirEntries)
 		}
+		cur := worktreeInfo{
+			name:      filepath.Base(currentGitRoot),
+			path:      currentGitRoot,
+			branch:    formatHeadLabel(meta.headBranch, meta.headDetached),
+			isCurrent: true,
+			isMain:    false,
+		}
+		list = append(list, cur)
+		if mainWT != nil {
+			list = append(list, *mainWT)
+		}
+		extra := len(dirEntries) - 1
+		if extra < 0 {
+			extra = 0
+		}
+		return list, extra
+	}
+
+	if mainWT != nil {
+		list = append(list, *mainWT)
+	}
+
+	for _, e := range dirEntries {
 		metaDir := filepath.Join(wtRootDir, e.Name())
 		gdRaw, err := readSmallFile(filepath.Join(metaDir, "gitdir"), 4096)
 		if err != nil {
@@ -207,13 +304,13 @@ func listGitWorktrees(commonGitDir, currentGitRoot string) []worktreeInfo {
 			name:      filepath.Base(wtPath),
 			path:      wtPath,
 			branch:    formatHeadLabel(wb, wd),
-			isCurrent: samePath(wtPath, currentGitRoot),
+			isCurrent: matchesCurrent(wtPath),
 			isMain:    false,
 		})
 	}
 
 	if len(list) <= 1 {
-		return nil
+		return nil, 0
 	}
 
 	// Deterministic ordering: current worktree first, main worktree second, then by name/path.
@@ -229,41 +326,128 @@ func listGitWorktrees(commonGitDir, currentGitRoot string) []worktreeInfo {
 		}
 		return list[i].path < list[j].path
 	})
-	return list
+	return list, 0
 }
 
-func resolveDefaultBaseRef(commonGitDir string) (baseRef string, defaultBranch string) {
+func isSafeGitRefPath(ref string) bool {
+	if ref == "" || strings.HasPrefix(ref, "/") || strings.HasPrefix(ref, "\\") || strings.Contains(ref, "\x00") {
+		return false
+	}
+	for _, seg := range strings.Split(strings.ReplaceAll(ref, "\\", "/"), "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveRefsPureGo(gitDir, commonGitDir, headRef, headDetached string) (baseRef string, defaultBranch string, headSHA string) {
 	if commonGitDir == "" {
-		return "", ""
+		return "", "", headDetached
 	}
 
-	var packed map[string]struct{}
+	var packed map[string]string
 	packedLoaded := false
-	hasRef := func(fullRef string) bool {
-		if st, err := os.Stat(filepath.Join(commonGitDir, filepath.FromSlash(fullRef))); err == nil && !st.IsDir() {
-			return true
+	loadedSet := make(map[string]struct{})
+
+	loadPacked := func(extraRefs ...string) {
+		wanted := []string{
+			"refs/remotes/origin/main",
+			"refs/remotes/origin/master",
+			"refs/heads/main",
+			"refs/heads/master",
+		}
+		if headRef != "" {
+			wanted = append(wanted, headRef)
+		}
+		wanted = append(wanted, extraRefs...)
+		for _, w := range wanted {
+			if w != "" {
+				loadedSet[w] = struct{}{}
+			}
+		}
+		packed = loadWantedPackedRefs(commonGitDir, wanted)
+		packedLoaded = true
+	}
+
+	readLooseFile := func(ref string) ([]byte, error) {
+		if !isSafeGitRefPath(ref) {
+			return nil, os.ErrInvalid
+		}
+		rel := filepath.FromSlash(ref)
+		if raw, err := readSmallFile(filepath.Join(commonGitDir, rel), 256); err == nil {
+			return raw, nil
+		}
+		if gitDir != "" && gitDir != commonGitDir {
+			return readSmallFile(filepath.Join(gitDir, rel), 256)
+		}
+		return nil, os.ErrNotExist
+	}
+
+	readLooseRef := func(fullRef string) (sha string, resolvedRef string, ok bool) {
+		curRef := fullRef
+		for depth := 0; depth < 4; depth++ {
+			raw, err := readLooseFile(curRef)
+			if err != nil {
+				return "", curRef, false
+			}
+			s := strings.TrimSpace(string(raw))
+			if strings.HasPrefix(s, "ref: ") {
+				next := strings.TrimSpace(strings.TrimPrefix(s, "ref: "))
+				if !isSafeGitRefPath(next) {
+					return "", curRef, false
+				}
+				curRef = next
+				continue
+			}
+			if isHexPrefix(s, 7) {
+				return s[:7], curRef, true
+			}
+			return "", curRef, false
+		}
+		return "", curRef, false
+	}
+
+	resolveRef := func(fullRef string) (sha string, ok bool) {
+		if !isSafeGitRefPath(fullRef) {
+			return "", false
+		}
+		s, finalRef, found := readLooseRef(fullRef)
+		if found {
+			return s, true
+		}
+		if finalRef == "" {
+			finalRef = fullRef
 		}
 		if !packedLoaded {
-			packed = loadWantedPackedRefs(commonGitDir, []string{
-				fullRef,
-				"refs/remotes/origin/main",
-				"refs/remotes/origin/master",
-				"refs/heads/main",
-				"refs/heads/master",
-			})
-			packedLoaded = true
+			loadPacked(finalRef)
 		}
-		if _, ok := packed[fullRef]; ok {
-			return true
+		if s, found := packed[finalRef]; found {
+			return s, true
 		}
-		// In case fullRef wasn't in the initial wanted list (custom origin/HEAD target).
-		if fullRef != "refs/remotes/origin/main" && fullRef != "refs/remotes/origin/master" &&
-			fullRef != "refs/heads/main" && fullRef != "refs/heads/master" {
-			extra := loadWantedPackedRefs(commonGitDir, []string{fullRef})
-			_, ok := extra[fullRef]
-			return ok
+		// Fallback for refs not in the initial packed-refs scan (e.g. custom origin/HEAD or symref target).
+		if _, alreadyScanned := loadedSet[finalRef]; !alreadyScanned {
+			loadedSet[finalRef] = struct{}{}
+			extra := loadWantedPackedRefs(commonGitDir, []string{finalRef})
+			if s, found := extra[finalRef]; found {
+				if packed == nil {
+					packed = extra
+				} else {
+					packed[finalRef] = s
+				}
+				return s, true
+			}
 		}
-		return false
+		return "", false
+	}
+
+	// Resolve HEAD short SHA in pure Go (0 subprocess spawns).
+	if headDetached != "" {
+		headSHA = headDetached
+	} else if headRef != "" {
+		if s, ok := resolveRef(headRef); ok {
+			headSHA = s
+		}
 	}
 
 	// 1. Prefer <commonGitDir>/refs/remotes/origin/HEAD symref.
@@ -272,12 +456,14 @@ func resolveDefaultBaseRef(commonGitDir string) (baseRef string, defaultBranch s
 		if strings.HasPrefix(s, "ref: refs/remotes/") {
 			targetFull := strings.TrimPrefix(s, "ref: ")
 			shortRef := strings.TrimPrefix(targetFull, "refs/remotes/")
-			if shortRef != "" && hasRef(targetFull) {
-				defBranch := shortRef
-				if idx := strings.IndexByte(shortRef, '/'); idx >= 0 {
-					defBranch = shortRef[idx+1:]
+			if shortRef != "" {
+				if _, ok := resolveRef(targetFull); ok {
+					defBranch := shortRef
+					if idx := strings.IndexByte(shortRef, '/'); idx >= 0 {
+						defBranch = shortRef[idx+1:]
+					}
+					return shortRef, defBranch, headSHA
 				}
-				return shortRef, defBranch
 			}
 		}
 	}
@@ -294,15 +480,15 @@ func resolveDefaultBaseRef(commonGitDir string) (baseRef string, defaultBranch s
 		{"refs/heads/master", "master", "master"},
 	}
 	for _, c := range candidates {
-		if hasRef(c.fullRef) {
-			return c.shortRef, c.defaultBranch
+		if _, ok := resolveRef(c.fullRef); ok {
+			return c.shortRef, c.defaultBranch, headSHA
 		}
 	}
-	return "", ""
+	return "", "", headSHA
 }
 
-func loadWantedPackedRefs(commonGitDir string, wanted []string) map[string]struct{} {
-	found := make(map[string]struct{})
+func loadWantedPackedRefs(commonGitDir string, wanted []string) map[string]string {
+	found := make(map[string]string)
 	f, err := os.Open(filepath.Join(commonGitDir, "packed-refs"))
 	if err != nil {
 		return found
@@ -323,9 +509,9 @@ func loadWantedPackedRefs(commonGitDir string, wanted []string) map[string]struc
 			continue
 		}
 		fields := strings.Fields(line)
-		if len(fields) >= 2 {
+		if len(fields) >= 2 && isHexPrefix(fields[0], 7) {
 			if _, ok := wantSet[fields[1]]; ok {
-				found[fields[1]] = struct{}{}
+				found[fields[1]] = fields[0][:7]
 				if len(found) == len(wantSet) {
 					break
 				}

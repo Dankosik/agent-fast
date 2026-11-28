@@ -13,7 +13,6 @@ import (
 )
 
 var (
-	makeTargetRe  = regexp.MustCompile(`^([A-Za-z0-9][A-Za-z0-9_.-]*)\s*:(?:[^=]|$)`)
 	cargoMemberRe = regexp.MustCompile(`"([^"]+)"|'([^']+)'`)
 )
 
@@ -60,7 +59,7 @@ func probeProjectMeta(dir, gitRoot string, agent AgentFormat) projectMetaResult 
 	}
 
 	// 2. Rust (Cargo.toml + [workspace].members up to 6 entries)
-	if raw, _, err := readFirstSmallFile(searchDirs, "Cargo.toml", 8192); err == nil {
+	if raw, _, err := readFirstSmallFile(searchDirs, "Cargo.toml", 65536); err == nil {
 		isWS, members := parseCargoWorkspaceMembers(string(raw))
 		if isWS {
 			if len(members) > 0 {
@@ -86,6 +85,14 @@ func probeProjectMeta(dir, gitRoot string, agent AgentFormat) projectMetaResult 
 	// 4. Python (pyproject.toml)
 	if _, ok := findFirstRegularFile(searchDirs, "pyproject.toml"); ok {
 		res.langLines = append(res.langLines, "python: pyproject.toml")
+	}
+
+	// 4b. 1-level polyglot monorepo fallback when root has no language manifests.
+	if len(res.langLines) == 0 {
+		res.langLines = probeSubdirLanguages(dir)
+		if len(res.langLines) == 0 && gitRoot != "" && !samePath(dir, gitRoot) {
+			res.langLines = probeSubdirLanguages(gitRoot)
+		}
 	}
 
 	// 5. Tools (go.work, mise.toml, justfile, Taskfile.yml, Makefile targets, CI workflows)
@@ -197,7 +204,7 @@ func stripTOMLComment(line string) string {
 }
 
 func probeNodeMeta(searchDirs []string) string {
-	raw, _, pkgErr := readFirstSmallFile(searchDirs, "package.json", 32768)
+	raw, _, pkgErr := readFirstSmallFile(searchDirs, "package.json", 65536)
 	_, hasPnpmWS := findFirstRegularFile(searchDirs, "pnpm-workspace.yaml")
 
 	pm := ""
@@ -266,12 +273,7 @@ func probeNodeMeta(searchDirs []string) string {
 			names = append(names, k)
 		}
 		sort.Strings(names)
-		extra := ""
-		if len(names) > 8 {
-			extra = fmt.Sprintf(", +%d", len(names)-8)
-			names = names[:8]
-		}
-		return fmt.Sprintf("node: %s | scripts: %s%s", pmLabel, strings.Join(names, ", "), extra)
+		return fmt.Sprintf("node: %s | scripts: %s", pmLabel, formatLimitedNames(names, 8))
 	}
 	return fmt.Sprintf("node: %s", pmLabel)
 }
@@ -282,24 +284,56 @@ func probeToolsMeta(searchDirs []string) string {
 	if fileExistsInDirs(searchDirs, "go.work") {
 		items = append(items, "go.work")
 	}
-	if fileExistsInDirs(searchDirs, "mise.toml") {
-		items = append(items, "mise.toml")
-	} else if fileExistsInDirs(searchDirs, ".mise.toml") {
-		items = append(items, ".mise.toml")
+
+	justRaw, hasJust := readFirstOf(searchDirs, []string{"justfile", "Justfile", ".justfile"}, 98304)
+
+	if miseRaw, miseName, ok := readFirstNamed(searchDirs, []string{"mise.toml", ".mise.toml"}, 32768); ok {
+		kind, shown, extra := parseMiseToml(miseRaw, hasJust)
+		switch {
+		case kind == "tasks" && len(shown) > 0:
+			if extra > 0 {
+				items = append(items, fmt.Sprintf("%s (tasks: %s, +%d)", miseName, strings.Join(shown, ", "), extra))
+			} else {
+				items = append(items, fmt.Sprintf("%s (tasks: %s)", miseName, strings.Join(shown, ", ")))
+			}
+		case kind == "tools" && len(shown) > 0:
+			if extra > 0 {
+				items = append(items, fmt.Sprintf("%s (%s, +%d)", miseName, strings.Join(shown, ", "), extra))
+			} else {
+				items = append(items, fmt.Sprintf("%s (%s)", miseName, strings.Join(shown, ", ")))
+			}
+		default:
+			items = append(items, miseName)
+		}
 	}
-	if fileExistsInDirs(searchDirs, "justfile") || fileExistsInDirs(searchDirs, "Justfile") || fileExistsInDirs(searchDirs, ".justfile") {
-		items = append(items, "justfile")
+
+	if hasJust {
+		recipes, extra := parseJustfileRecipes(justRaw, 6)
+		if len(recipes) > 0 {
+			if extra > 0 {
+				items = append(items, fmt.Sprintf("justfile (%s, +%d)", strings.Join(recipes, ", "), extra))
+			} else {
+				items = append(items, fmt.Sprintf("justfile (%s)", strings.Join(recipes, ", ")))
+			}
+		} else {
+			items = append(items, "justfile")
+		}
 	}
+
 	if fileExistsInDirs(searchDirs, "Taskfile.yml") {
 		items = append(items, "Taskfile.yml")
 	} else if fileExistsInDirs(searchDirs, "Taskfile.yaml") {
 		items = append(items, "Taskfile.yaml")
 	}
 
-	if raw, _, err := readFirstSmallFile(searchDirs, "Makefile", 16384); err == nil {
-		targets := parseMakeTargets(raw, 8)
+	if raw, makeDir, err := readFirstSmallFile(searchDirs, "Makefile", 98304); err == nil {
+		targets, extra := parseMakeTargetsWithIncludes(makeDir, raw, 8)
 		if len(targets) > 0 {
-			items = append(items, fmt.Sprintf("Makefile (%s)", strings.Join(targets, ", ")))
+			if extra > 0 {
+				items = append(items, fmt.Sprintf("Makefile (%s, +%d)", strings.Join(targets, ", "), extra))
+			} else {
+				items = append(items, fmt.Sprintf("Makefile (%s)", strings.Join(targets, ", ")))
+			}
 		} else {
 			items = append(items, "Makefile")
 		}
@@ -319,29 +353,18 @@ func probeToolsMeta(searchDirs []string) string {
 	return "tools: " + strings.Join(items, ", ")
 }
 
-func parseMakeTargets(raw []byte, maxTargets int) []string {
-	var targets []string
-	seen := make(map[string]struct{})
-	sc := bufio.NewScanner(bytes.NewReader(raw))
-	for sc.Scan() {
-		m := makeTargetRe.FindStringSubmatch(sc.Text())
-		if len(m) < 2 {
-			continue
-		}
-		t := m[1]
-		if strings.HasPrefix(t, ".") {
-			continue
-		}
-		if _, ok := seen[t]; ok {
-			continue
-		}
-		seen[t] = struct{}{}
-		targets = append(targets, t)
-		if len(targets) >= maxTargets {
-			break
+func readFirstOf(searchDirs []string, names []string, maxBytes int64) ([]byte, bool) {
+	raw, _, ok := readFirstNamed(searchDirs, names, maxBytes)
+	return raw, ok
+}
+
+func readFirstNamed(searchDirs []string, names []string, maxBytes int64) ([]byte, string, bool) {
+	for _, name := range names {
+		if raw, _, err := readFirstSmallFile(searchDirs, name, maxBytes); err == nil {
+			return raw, name, true
 		}
 	}
-	return targets
+	return nil, "", false
 }
 
 func countCIWorkflows(searchDirs []string) int {
@@ -373,20 +396,36 @@ func probeDocsMeta(searchDirs []string, agent AgentFormat) string {
 	if fileExistsInDirs(searchDirs, "README.md") {
 		items = append(items, "README.md")
 	}
-	if agent != AgentClaude {
+	if agent != AgentClaude && agent != AgentCodex && agent != AgentOpenCode {
 		if fileExistsInDirs(searchDirs, "AGENTS.md") {
 			items = append(items, "AGENTS.md")
 		}
+	}
+	if agent != AgentClaude {
 		if fileExistsInDirs(searchDirs, "CLAUDE.md") {
 			items = append(items, "CLAUDE.md")
 		}
 	}
 
+	if n := countDirItems(searchDirs, "docs"); n > 0 {
+		var subTags []string
+		if countDirItems(searchDirs, "docs", "adr") > 0 {
+			subTags = append(subTags, "adr/")
+		}
+		if countDirItems(searchDirs, "docs", "decisions") > 0 {
+			subTags = append(subTags, "decisions/")
+		}
+		if len(subTags) > 0 {
+			items = append(items, fmt.Sprintf("docs/ (%d, %s)", n, strings.Join(subTags, ", ")))
+		} else {
+			items = append(items, fmt.Sprintf("docs/ (%d)", n))
+		}
+	}
 	docDirs := []struct {
 		parts []string
 		label string
 	}{
-		{[]string{"docs"}, "docs/"},
+		{[]string{"decisions"}, "decisions/"},
 		{[]string{"plans"}, "plans/"},
 		{[]string{"specs"}, "specs/"},
 		{[]string{".agents", "skills"}, ".agents/skills/"},

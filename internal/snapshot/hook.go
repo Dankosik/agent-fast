@@ -66,6 +66,9 @@ type HookPayload struct {
 	HookEventName         string   `json:"hookEventName"`
 	HookEventNameSnake    string   `json:"hook_event_name"`
 	ArtifactDirectoryPath string   `json:"artifactDirectoryPath"`
+	Source                string   `json:"source"`
+	TranscriptPath        string   `json:"transcript_path"`
+	PermissionMode        string   `json:"permission_mode"`
 }
 
 // WorkspaceDirs returns all unique non-empty workspace directories from the hook
@@ -119,6 +122,9 @@ func (p *HookPayload) EventName() string {
 }
 
 // DetectAgent infers the calling host from payload field naming conventions.
+// Avoids activating Claude-only delta omissions unless a positive Claude signal
+// is present (transcript_path under .claude/ or permission_mode), so Codex and
+// Qwen snake_case payloads never lose git status / dirty / commits under --agent auto.
 func (p *HookPayload) DetectAgent() AgentFormat {
 	if p == nil {
 		return AgentAgy
@@ -129,10 +135,27 @@ func (p *HookPayload) DetectAgent() AgentFormat {
 	if p.ConversationID != "" || len(p.WorkspacePaths) > 0 || p.ArtifactDirectoryPath != "" || p.HookEventName != "" {
 		return AgentAgy
 	}
-	if p.SessionID != "" || p.HookEventNameSnake != "" {
+	if hasPathSegment(p.TranscriptPath, ".codex") {
+		return AgentCodex
+	}
+	if hasPathSegment(p.TranscriptPath, ".qwen") {
+		return AgentQwen
+	}
+	if hasPathSegment(p.TranscriptPath, ".claude") || strings.TrimSpace(p.PermissionMode) != "" {
 		return AgentClaude
 	}
+	if p.SessionID != "" || p.HookEventNameSnake != "" {
+		return AgentQwen
+	}
 	return AgentAgy
+}
+
+func hasPathSegment(p, seg string) bool {
+	if p == "" {
+		return false
+	}
+	slash := strings.ReplaceAll(p, "\\", "/")
+	return strings.Contains(slash, "/"+seg+"/") || strings.HasPrefix(slash, seg+"/")
 }
 
 // ReadPayloadNonBlocking reads a single JSON object from r without hanging if
@@ -241,7 +264,17 @@ func FormatHookOutputForEvent(agent AgentFormat, eventName string, text string) 
 
 // RunHook executes the complete fail-open SessionStart/SubagentStart flow.
 func RunHook(ctx context.Context, stdin io.Reader, agent AgentFormat, fallbackCwd string, opts Options) string {
-	payload, hasPayload := ReadPayloadNonBlocking(stdin, 250*time.Millisecond)
+	var (
+		payload    *HookPayload
+		hasPayload bool
+	)
+	// Skip stdin polling when called directly with an explicit --cwd and non-hook format
+	// (plain/opencode), avoiding a 250 ms idle-pipe stall under wrappers that leave stdin open.
+	skipStdin := (agent == AgentPlain || agent == AgentOpenCode) && strings.TrimSpace(fallbackCwd) != ""
+	if !skipStdin {
+		payload, hasPayload = ReadPayloadNonBlocking(stdin, 250*time.Millisecond)
+	}
+
 	var roots []string
 	eventName := "SessionStart"
 	if hasPayload && payload != nil {
@@ -251,6 +284,11 @@ func RunHook(ctx context.Context, stdin io.Reader, agent AgentFormat, fallbackCw
 		}
 		if agent == AgentAuto || agent == "" {
 			agent = payload.DetectAgent()
+		}
+		// Never re-inject on resume/fork: the session already carries its prefix cache.
+		switch strings.ToLower(strings.TrimSpace(payload.Source)) {
+		case "resume", "fork":
+			return FormatHookOutputForEvent(agent, eventName, "")
 		}
 	}
 	if len(roots) == 0 {

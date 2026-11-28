@@ -41,22 +41,24 @@ type commitEntry struct {
 }
 
 type gitProbeResult struct {
-	meta           *gitMeta
-	statusOK       bool
-	branch         string
-	upstreamAhead  int
-	upstreamBehind int
-	upstreamGone   bool
-	headSHA        string
-	headCommitTime int64
-	dirty          []string
-	commits        []commitEntry
-	hasBaseDiff    bool
-	baseAhead      int
-	baseBehind     int
-	diffFiles      int
-	diffIns        int
-	diffDel        int
+	meta             *gitMeta
+	statusOK         bool
+	branch           string
+	upstreamAhead    int
+	upstreamBehind   int
+	upstreamGone     bool
+	headSHA          string
+	headCommitTime   int64
+	dirty            []string
+	commits          []commitEntry
+	worktrees        []worktreeInfo
+	worktreeOverflow int
+	hasBaseDiff      bool
+	baseAhead        int
+	baseBehind       int
+	diffFiles        int
+	diffIns          int
+	diffDel          int
 }
 
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
@@ -79,14 +81,18 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	return stdout.String(), nil
 }
 
-func probeGit(ctx context.Context, dir string, meta *gitMeta, opts Options) gitProbeResult {
+func probeGit(ctx context.Context, dir string, meta *gitMeta, hasCodeGraphDB bool, opts Options) gitProbeResult {
 	res := gitProbeResult{meta: meta}
 	if meta == nil {
 		return res
 	}
+	res.headSHA = meta.headSHA
 
+	needStatus := opts.Agent != AgentClaude
 	needCommits := !opts.Compact && opts.Agent != AgentClaude
-	wantBaseDiff := !meta.isOnDefaultBranch() && meta.baseRef != ""
+	needLog := needCommits || (hasCodeGraphDB && !meta.isUnborn)
+	wantBaseDiff := meta.isFeatureBranch()
+	wantShortStat := wantBaseDiff && !opts.Compact
 
 	var (
 		wg         sync.WaitGroup
@@ -98,38 +104,56 @@ func probeGit(ctx context.Context, dir string, meta *gitMeta, opts Options) gitP
 		shortStat  string
 	)
 
-	wg.Add(2)
+	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		statusOut, statusErr = runGit(ctx, dir, "status", "--porcelain=v1", "-b", "--untracked-files=normal", "--", ".")
+		res.worktrees, res.worktreeOverflow = listGitWorktrees(meta)
 	}()
-	go func() {
-		defer wg.Done()
-		if needCommits {
-			logOut, _ = runGit(ctx, dir, "log", "-n", "2", "--format=%h %ct %s")
-		} else {
-			logOut, _ = runGit(ctx, dir, "log", "-n", "1", "--format=%h %ct")
-		}
-	}()
+
+	if needStatus {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			statusOut, statusErr = runGit(ctx, dir, "status", "--porcelain=v1", "-b", "--untracked-files=normal")
+		}()
+	}
+
+	if needLog {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if needCommits {
+				logOut, _ = runGit(ctx, dir, "log", "-n", "2", "--format=%h %ct %s")
+			} else {
+				logOut, _ = runGit(ctx, dir, "log", "-n", "1", "--format=%h %ct")
+			}
+		}()
+	}
 
 	var diffCancel context.CancelFunc
 	if wantBaseDiff {
-		diffTimeout := 250 * time.Millisecond
-		if opts.GitTimeout > 600*time.Millisecond {
+		diffTimeout := 400 * time.Millisecond
+		if opts.GitTimeout > 800*time.Millisecond {
 			diffTimeout = opts.GitTimeout / 2
+		}
+		if opts.GitTimeout > 0 && diffTimeout > opts.GitTimeout {
+			diffTimeout = opts.GitTimeout
 		}
 		var diffCtx context.Context
 		diffCtx, diffCancel = context.WithTimeout(ctx, diffTimeout)
 		revRange := meta.baseRef + "...HEAD"
-		wg.Add(2)
+		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			revListOut, revListErr = runGit(diffCtx, dir, "rev-list", "--left-right", "--count", revRange)
 		}()
-		go func() {
-			defer wg.Done()
-			shortStat, _ = runGit(diffCtx, dir, "diff", "--no-ext-diff", "--shortstat", revRange)
-		}()
+		if wantShortStat {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				shortStat, _ = runGit(diffCtx, dir, "diff", "--no-ext-diff", "--shortstat", revRange)
+			}()
+		}
 	}
 
 	wg.Wait()
@@ -137,7 +161,7 @@ func probeGit(ctx context.Context, dir string, meta *gitMeta, opts Options) gitP
 		diffCancel()
 	}
 
-	if statusErr == nil && statusOut != "" {
+	if needStatus && statusErr == nil && statusOut != "" {
 		res.statusOK = true
 		lines := strings.Split(strings.TrimRight(statusOut, "\r\n"), "\n")
 		for _, line := range lines {
@@ -148,6 +172,18 @@ func probeGit(ctx context.Context, dir string, meta *gitMeta, opts Options) gitP
 			if strings.TrimSpace(line) != "" {
 				res.dirty = append(res.dirty, formatDirtyEntry(line))
 			}
+		}
+	}
+
+	if res.branch == "" {
+		if meta.headBranch != "" {
+			if meta.isUnborn {
+				res.branch = meta.headBranch + " (unborn)"
+			} else {
+				res.branch = meta.headBranch
+			}
+		} else if meta.headDetached != "" {
+			res.branch = "HEAD (detached)"
 		}
 	}
 

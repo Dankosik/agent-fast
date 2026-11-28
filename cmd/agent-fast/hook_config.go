@@ -53,13 +53,13 @@ func runHookConfig(args []string, stdout, stderr io.Writer) int {
 	if *subagentOnly {
 		switch agentFmt {
 		case snapshot.AgentCodex:
-			fmt.Fprintf(stderr, "Error: --subagent is intentionally unsupported for codex (Codex subagents share the parent's SessionStart prefix cache; use SessionStart only)\n")
+			fmt.Fprintf(stderr, "Error: --subagent is intentionally unsupported for codex (Codex subagents share a ~40K sibling-to-sibling prefix cache across parallel/sequential spawns; use SessionStart only)\n")
 			return 2
 		case snapshot.AgentAgy:
 			fmt.Fprintf(stderr, "Error: --subagent is not used for agy (Antigravity uses SessionStart)\n")
 			return 2
 		case snapshot.AgentOpenCode:
-			fmt.Fprintf(stderr, "Error: --subagent is not used for opencode (the OpenCode plugin caches snapshots per session/directory automatically)\n")
+			fmt.Fprintf(stderr, "Error: --subagent is not used for opencode (the OpenCode plugin caches snapshots per session automatically)\n")
 			return 2
 		}
 	}
@@ -102,7 +102,7 @@ func runHookConfig(args []string, stdout, stderr io.Writer) int {
 		if !*subagentOnly {
 			hooksMap["SessionStart"] = []map[string]any{
 				{
-					"matcher": "",
+					"matcher": "startup|clear|compact",
 					"hooks": []map[string]any{
 						{
 							"type":    "command",
@@ -117,12 +117,16 @@ func runHookConfig(args []string, stdout, stderr io.Writer) int {
 			"hooks": hooksMap,
 		}
 	case snapshot.AgentCodex:
-		// Intentionally SessionStart ONLY (no --compact SubagentStart) to preserve
-		// Codex's parent->subagent prompt-cache prefix sharing.
+		// Intentionally SessionStart ONLY (no --compact SubagentStart): Codex subagents
+		// share a ~40K-token sibling-to-sibling prompt prefix cache (98.6-99.8% hit rate
+		// across spawns #2..N); injecting a dynamic SubagentStart snapshot would bust it.
+		// Note: Codex enforces a Trust Gate via [hooks.state] in ~/.codex/config.toml;
+		// approve the new hook once in the Codex TUI so it also runs in `codex exec`.
 		snippet = map[string]any{
 			"hooks": map[string]any{
 				"SessionStart": []map[string]any{
 					{
+						"matcher": "startup|clear|compact",
 						"hooks": []map[string]any{
 							{
 								"type":    "command",
@@ -195,59 +199,156 @@ func runHookConfig(args []string, stdout, stderr io.Writer) int {
 
 func renderOpenCodePlugin(binPath string) string {
 	binLiteral, _ := json.Marshal(binPath)
-	return fmt.Sprintf(`// agent-fast-snapshot.mjs — Drop into ~/.config/opencode/plugins/
-// Zero-dependency OpenCode v1/v2 plugin that injects an agent-fast workspace
-// snapshot once per session/directory (cached for prompt-cache stability) and
-// fails open on any error or timeout.
-import { execFileSync } from "node:child_process";
+	return fmt.Sprintf(`// agent-fast-snapshot.js — Drop into ~/.config/opencode/plugins/
+// Zero-dependency OpenCode v1/v2 plugin (.js — required by OpenCode v2.2.7+
+// plugin directory discovery, which scans .ts and .js only) that injects an
+// agent-fast workspace snapshot once per session (LRU-cached strictly by
+// sessionID for prompt-cache stability, invalidated on compaction) and fails
+// open on any error or timeout.
+import { execFile } from "node:child_process";
 
 const BIN = %s;
-const TIMEOUT_MS = 1000;
-const MAX_CACHE_ENTRIES = 64;
+const TIMEOUT_MS = 2500;
+const MAX_CACHE_ENTRIES = 512;
 
 const snapshotCache = new Map();
+const inFlight = new Map();
+const sessionEpoch = new Map();
 
-function getSnapshot(sessionID, dir) {
-  const cwd = typeof dir === "string" ? dir.trim() : "";
-  if (!cwd) return "";
-  const key = `+"`${sessionID || \"default\"}\\0${cwd}`"+`;
-  if (snapshotCache.has(key)) return snapshotCache.get(key);
-
-  let text = "";
-  try {
-    text = String(
-      execFileSync(BIN, ["snapshot", "--agent", "opencode", "--cwd", cwd], {
-        encoding: "utf8",
-        timeout: TIMEOUT_MS,
-        stdio: ["ignore", "pipe", "ignore"],
-        windowsHide: true,
-      }) ?? ""
-    ).trim();
-  } catch {
-    text = "";
+function invalidateSession(sessionID) {
+  const sid = typeof sessionID === "string" ? sessionID.trim() : "";
+  if (!sid) return;
+  snapshotCache.delete(sid);
+  inFlight.delete(sid);
+  sessionEpoch.set(sid, (sessionEpoch.get(sid) || 0) + 1);
+  if (sessionEpoch.size > MAX_CACHE_ENTRIES * 2) {
+    const oldest = sessionEpoch.keys().next().value;
+    if (oldest !== undefined) sessionEpoch.delete(oldest);
   }
+}
 
-  if (snapshotCache.size >= MAX_CACHE_ENTRIES) {
+function cacheGet(key) {
+  if (!snapshotCache.has(key)) return undefined;
+  const val = snapshotCache.get(key);
+  // Refresh LRU recency so active sessions are not evicted in long-lived daemons.
+  snapshotCache.delete(key);
+  snapshotCache.set(key, val);
+  return val;
+}
+
+function cacheSet(key, val) {
+  if (snapshotCache.has(key)) {
+    snapshotCache.delete(key);
+  } else if (snapshotCache.size >= MAX_CACHE_ENTRIES) {
     const oldest = snapshotCache.keys().next().value;
     if (oldest !== undefined) snapshotCache.delete(oldest);
   }
-  snapshotCache.set(key, text);
-  return text;
+  snapshotCache.set(key, val);
+}
+
+function runSnapshot(cwd) {
+  return new Promise((resolve) => {
+    execFile(
+      BIN,
+      ["snapshot", "--agent", "opencode", "--cwd", cwd],
+      {
+        encoding: "utf8",
+        timeout: TIMEOUT_MS,
+        windowsHide: true,
+      },
+      (error, stdout) => {
+        if (error) return resolve("");
+        resolve(String(stdout ?? "").trim());
+      }
+    );
+  });
+}
+
+async function getSnapshot(sessionID, resolveDir) {
+  const sid = typeof sessionID === "string" ? sessionID.trim() : "";
+  if (sid) {
+    const cached = cacheGet(sid);
+    if (cached !== undefined) return cached;
+    if (inFlight.has(sid)) return inFlight.get(sid);
+
+    const epoch = sessionEpoch.get(sid) || 0;
+    const pending = (async () => {
+      let cwd = "";
+      try {
+        const dir = typeof resolveDir === "function" ? await resolveDir() : resolveDir;
+        cwd = typeof dir === "string" ? dir.trim() : "";
+      } catch {
+        cwd = "";
+      }
+      if (!cwd) return "";
+      const text = await runSnapshot(cwd);
+      if ((sessionEpoch.get(sid) || 0) === epoch) {
+        cacheSet(sid, text);
+      }
+      return text;
+    })()
+      .catch(() => {
+        if ((sessionEpoch.get(sid) || 0) === epoch) {
+          cacheSet(sid, "");
+        }
+        return "";
+      })
+      .finally(() => {
+        if (inFlight.get(sid) === pending) {
+          inFlight.delete(sid);
+        }
+      });
+
+    inFlight.set(sid, pending);
+    return pending;
+  }
+
+  let cwd = "";
+  try {
+    const dir = typeof resolveDir === "function" ? await resolveDir() : resolveDir;
+    cwd = typeof dir === "string" ? dir.trim() : "";
+  } catch {
+    cwd = "";
+  }
+  if (!cwd) return "";
+
+  const key = `+"`dir:${cwd}`"+`;
+  const cached = cacheGet(key);
+  if (cached !== undefined) return cached;
+  if (inFlight.has(key)) return inFlight.get(key);
+
+  const pending = runSnapshot(cwd)
+    .then((text) => {
+      cacheSet(key, text);
+      return text;
+    })
+    .catch(() => {
+      cacheSet(key, "");
+      return "";
+    })
+    .finally(() => {
+      if (inFlight.get(key) === pending) {
+        inFlight.delete(key);
+      }
+    });
+
+  inFlight.set(key, pending);
+  return pending;
 }
 
 function appendSystemText(system, text) {
   if (!Array.isArray(system) || !text) return;
-  if (system.length > 0 && typeof system[0] === "object" && system[0] !== null) {
-    system.push({ type: "text", text });
+  if (system.length > 0 && typeof system[0] === "string") {
+    system.push(text);
     return;
   }
-  system.push(text);
+  system.push({ type: "text", text });
 }
 
 const AgentFastSnapshotPlugin = {
   id: "agent-fast-snapshot",
 
-  // OpenCode v2 entrypoint (dual-shape compatible with OpenCode v2.2.7+).
+  // OpenCode v2 entrypoint (compatible with OpenCode v2.2.7+).
   async setup(ctx) {
     if (!ctx?.session?.hook) return;
     await ctx.session.hook("context", async (event, output) => {
@@ -255,28 +356,39 @@ const AgentFastSnapshotPlugin = {
         ? output.system
         : event?.system;
       if (!Array.isArray(targetSystem)) return;
-      let dir = "";
-      try {
-        if (event?.sessionID && ctx.session?.get) {
-          const info = await ctx.session.get({ sessionID: event.sessionID });
-          const s = info?.data ?? info;
-          dir = s?.directory || s?.worktree || s?.location?.directory || "";
+
+      const snap = await getSnapshot(event?.sessionID, async () => {
+        let dir = "";
+        try {
+          if (event?.sessionID && ctx.session?.get) {
+            const info = await ctx.session.get({ sessionID: event.sessionID });
+            const s = info?.data ?? info;
+            dir = s?.directory || s?.worktree || s?.location?.directory || "";
+          }
+        } catch {
+          dir = "";
         }
-      } catch {
-        dir = "";
-      }
-      if (!dir) {
-        dir =
-          (typeof ctx.location === "string"
-            ? ctx.location
-            : ctx.location?.directory) ||
-          ctx.directory ||
-          ctx.worktree ||
-          process.cwd();
-      }
-      const snap = getSnapshot(event?.sessionID, dir);
+        if (!dir) {
+          dir =
+            (typeof ctx.location === "string"
+              ? ctx.location
+              : ctx.location?.directory) ||
+            ctx.directory ||
+            ctx.worktree ||
+            process.cwd();
+        }
+        return dir;
+      });
       appendSystemText(targetSystem, snap);
     });
+
+    try {
+      await ctx.session.hook("compaction", (event) => {
+        invalidateSession(event?.sessionID);
+      });
+    } catch {
+      // Fail open on OpenCode versions that do not expose a compaction hook.
+    }
   },
 
   // OpenCode v1 entrypoint (dual-shape compatibility).
@@ -285,9 +397,12 @@ const AgentFastSnapshotPlugin = {
     return {
       "experimental.chat.system.transform": async (hookInput, output) => {
         if (!output || !Array.isArray(output.system)) return;
-        const snap = getSnapshot(hookInput?.sessionID, baseDir);
+        const snap = await getSnapshot(hookInput?.sessionID, baseDir);
         if (!snap) return;
         output.system.push(snap);
+      },
+      "experimental.session.compacting": async (hookInput) => {
+        invalidateSession(hookInput?.sessionID);
       },
     };
   },

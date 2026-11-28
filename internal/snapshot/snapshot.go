@@ -2,6 +2,7 @@ package snapshot
 
 import (
 	"context"
+	"io"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -28,7 +29,7 @@ type Options struct {
 func DefaultOptions() Options {
 	return Options{
 		MaxBytes:    budget.DefaultSnapshotMaxBytes,
-		GitTimeout:  600 * time.Millisecond,
+		GitTimeout:  900 * time.Millisecond,
 		ScanTimeout: 250 * time.Millisecond,
 	}
 }
@@ -42,7 +43,7 @@ func resolveOptions(opts Options) Options {
 		opts.MaxBytes = budget.DefaultSnapshotMaxBytes
 	}
 	if opts.GitTimeout <= 0 {
-		opts.GitTimeout = 600 * time.Millisecond
+		opts.GitTimeout = 900 * time.Millisecond
 	}
 	if opts.ScanTimeout <= 0 {
 		opts.ScanTimeout = 250 * time.Millisecond
@@ -107,8 +108,8 @@ func BuildMulti(ctx context.Context, workspaceDirs []string, opts Options) strin
 	primaryDir := safeRoots[0]
 	secondaryDirs := safeRoots[1:]
 
-	// Pure-Go .git inspection runs once upfront (~0.2-0.5 ms, 0 spawns) so git,
-	// project-meta, and codegraph probes all share gitRoot/worktree metadata.
+	// Pure-Go .git inspection runs once upfront (~0.1-0.3 ms, 0 spawns) so git,
+	// project-meta, and codegraph probes all share gitRoot/worktree/head metadata.
 	gMeta := inspectGitMeta(primaryDir)
 	gitRoot := ""
 	if gMeta != nil {
@@ -122,7 +123,34 @@ func BuildMulti(ctx context.Context, workspaceDirs []string, opts Options) strin
 		metaRes   projectMetaResult
 		alsoItems []string
 		alsoExtra int
+		secDone   chan struct{}
 	)
+
+	if len(secondaryDirs) > 0 {
+		secDone = make(chan struct{})
+		go func() {
+			defer close(secDone)
+			alsoItems, alsoExtra = probeSecondaryRoots(ctx, secondaryDirs, opts.GitTimeout)
+		}()
+	}
+	getAlso := func() ([]string, int) {
+		if secDone != nil {
+			<-secDone
+		}
+		return alsoItems, alsoExtra
+	}
+
+	// Non-git directories may be multi-repo meta-workspaces (e.g. ~/Projects/bitrina)
+	// or large containers (>50 dirs). Handle them in pure Go with 0 git spawns.
+	if gMeta == nil {
+		if wsOut, ok := tryBuildNonGitWorkspace(primaryDir, getAlso, opts); ok {
+			return wsOut
+		}
+	}
+
+	// Pre-check CodeGraph DB presence (0 spawns) so probeGit skips `git log`
+	// whenever commits are omitted (--agent claude / --compact) and no DB exists.
+	cgFound, cgMtime, cgMtimeNano, cgMainIndexed := probeCodeGraphDB(primaryDir, gMeta)
 
 	wg.Add(3)
 	go func() {
@@ -132,14 +160,14 @@ func BuildMulti(ctx context.Context, workspaceDirs []string, opts Options) strin
 		}
 		gitCtx, cancel := context.WithTimeout(ctx, opts.GitTimeout)
 		defer cancel()
-		gitRes = probeGit(gitCtx, primaryDir, gMeta, opts)
+		gitRes = probeGit(gitCtx, primaryDir, gMeta, cgFound, opts)
 	}()
 
 	go func() {
 		defer wg.Done()
 		scanCtx, cancel := context.WithTimeout(ctx, opts.ScanTimeout)
 		defer cancel()
-		treeRes = probeTree(scanCtx, primaryDir, opts.Agent, opts.Compact)
+		treeRes = probeTree(scanCtx, primaryDir, opts.Compact)
 	}()
 
 	go func() {
@@ -147,17 +175,12 @@ func BuildMulti(ctx context.Context, workspaceDirs []string, opts Options) strin
 		metaRes = probeProjectMeta(primaryDir, gitRoot, opts.Agent)
 	}()
 
-	if len(secondaryDirs) > 0 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			alsoItems, alsoExtra = probeSecondaryRoots(ctx, secondaryDirs, opts.GitTimeout)
-		}()
+	wg.Wait()
+	if secDone != nil {
+		<-secDone
 	}
 
-	wg.Wait()
-
-	codegraphLine := probeCodeGraph(primaryDir, gMeta, gitRes.headCommitTime)
+	codegraphLine := formatCodeGraphStatusDetailed(gMeta, cgFound, cgMtime, cgMtimeNano, cgMainIndexed, gitRes.headCommitTime)
 	return assembleSnapshot(primaryDir, gitRes, codegraphLine, metaRes, treeRes, alsoItems, alsoExtra, opts)
 }
 
@@ -322,8 +345,9 @@ func formatMetaDocs(codegraphLine string, langLines []string, toolsLine string, 
 			return false
 		}
 		if len(line) > avail {
+			orig := line
 			line = trimListLine(line, avail)
-			if line == "" {
+			if line == "" || isTruncatedFirstToken(orig, line) {
 				return false
 			}
 		}
@@ -381,23 +405,65 @@ func trimListLine(line string, maxBytes int) string {
 		if idx := strings.LastIndex(cut, " | "); idx > maxBytes/3 {
 			return strings.TrimRight(cut[:idx], " ,|([")
 		}
+		// If cut landed mid-word right after an open '(' with no completed item inside
+		// (e.g. "tools: mise.toml (ca"), step back cleanly before '(' when possible.
+		if pIdx := strings.LastIndexByte(cut, '('); pIdx > 0 {
+			after := cut[pIdx+1:]
+			if !strings.Contains(after, ")") && !strings.Contains(after, ", ") && len(after) < 6 {
+				if before := strings.TrimRight(cut[:pIdx], " ,|(["); len(before) >= 8 {
+					return before
+				}
+			}
+		}
 		return strings.TrimRight(cut, " ,|([")
 	}
 
-	base := trimBase(maxBytes - 3)
-	closers := unclosedDelimiters(base)
-	if len(base)+3+len(closers) > maxBytes {
-		base = trimBase(maxBytes - 3 - len(closers))
-		closers = unclosedDelimiters(base)
+	limit := maxBytes - 3
+	for attempt := 0; attempt < 4; attempt++ {
+		if limit <= 0 {
+			return ""
+		}
+		base := trimBase(limit)
+		if base == "" {
+			return ""
+		}
+		closers := unclosedDelimiters(base)
+		if len(base)+3+len(closers) <= maxBytes {
+			return base + "..." + closers
+		}
+		nextLimit := maxBytes - 3 - len(closers)
+		if nextLimit >= limit {
+			nextLimit = limit - 1
+		}
+		limit = nextLimit
 	}
-	if base == "" {
-		return ""
+	return ""
+}
+
+// isTruncatedFirstToken reports whether trimming a "key: value..." line chopped
+// through the very first value token (e.g. "tools: Makefil..." or "docs: REA...").
+func isTruncatedFirstToken(orig, trimmed string) bool {
+	colon := strings.Index(orig, ": ")
+	if colon < 0 {
+		return false
 	}
-	res := base + "..." + closers
-	if len(res) > maxBytes {
-		return budget.SliceUTF8Bytes(line, maxBytes-3) + "..."
+	valStart := colon + 2
+	if !strings.HasPrefix(trimmed, orig[:valStart]) {
+		return true
 	}
-	return res
+	rest := orig[valStart:]
+	tokEnd := strings.IndexAny(rest, " ,([|")
+	if tokEnd < 0 {
+		tokEnd = len(rest)
+	}
+	if tokEnd == 0 {
+		return false
+	}
+	trimmedVal := strings.TrimSuffix(trimmed[valStart:], "...")
+	if len(trimmedVal) < tokEnd && strings.HasPrefix(rest[:tokEnd], trimmedVal) {
+		return tokEnd <= 16 || len(trimmedVal) < 12
+	}
+	return false
 }
 
 func unclosedDelimiters(s string) string {
@@ -429,10 +495,5 @@ func readSmallFile(path string, maxBytes int64) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	buf := make([]byte, maxBytes)
-	n, err := f.Read(buf)
-	if err != nil && n == 0 {
-		return nil, err
-	}
-	return buf[:n], nil
+	return io.ReadAll(io.LimitReader(f, maxBytes))
 }

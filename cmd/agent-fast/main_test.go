@@ -124,8 +124,17 @@ func TestCmdSnapshotCompactAndAgents(t *testing.T) {
 	if code := runSnapshot([]string{"--agent", "opencode", "--cwd", dir}, nil, &ocOut, &errBuf); code != 0 {
 		t.Fatalf("opencode snapshot exit %d", code)
 	}
-	if !strings.HasPrefix(ocOut.String(), "[Workspace Snapshot]") {
+	if !strings.HasPrefix(ocOut.String(), "[Workspace Snapshot (at session start)]") {
 		t.Fatalf("expected opencode plain snapshot text, got:\n%s", ocOut.String())
+	}
+
+	// Plain mode with an empty non-nil stdin pipe and no --cwd must fall back to cwd (not 0 bytes).
+	var pipedPlain bytes.Buffer
+	if code := runSnapshot([]string{"--agent", "plain"}, bytes.NewReader(nil), &pipedPlain, &errBuf); code != 0 {
+		t.Fatalf("piped plain snapshot exit %d", code)
+	}
+	if !strings.HasPrefix(pipedPlain.String(), "[Workspace Snapshot (at session start)]") {
+		t.Fatalf("expected non-empty snapshot for plain mode with empty piped stdin, got %q", pipedPlain.String())
 	}
 
 	// Fail open on invalid flags or unknown agent.

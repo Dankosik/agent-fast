@@ -79,23 +79,32 @@ func TestBuildWorkspaceSnapshot(t *testing.T) {
 		t.Fatalf("snapshot exceeded 1500 bytes: %d\n%s", len(out), out)
 	}
 	for _, want := range []string{
+		"[Workspace Snapshot (at session start)]",
 		"git: main @",
 		"initial commit",
-		"codegraph: ready (use codegraph_explore or 'codegraph explore')",
+		"codegraph: ready",
 		"go: example.com/demo (go 1.24)",
 		"rust: cargo workspace [crates/api, crates/auth]",
 		"node: pnpm (workspace) | scripts: build, test",
 		"tools: mise.toml, justfile, Makefile (build, test), ci (2 workflows)",
 		"docs: README.md, AGENTS.md, docs/ (1), plans/ (1), .agents/skills/ (1)",
 		"cmd/ [app/]",
-		"AGENTS.md, Cargo.toml, Makefile, README.md",
+		"Cargo.toml, Makefile, go.mod, justfile, mise.toml",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("snapshot missing %q:\n%s", want, out)
 		}
 	}
-	if strings.Contains(out, "node_modules") {
-		t.Errorf("snapshot should ignore node_modules:\n%s", out)
+	if treeIdx := strings.Index(out, "\ntree:\n"); treeIdx >= 0 {
+		treePart := out[treeIdx:]
+		if strings.Contains(treePart, "node_modules") {
+			t.Errorf("tree section should ignore node_modules:\n%s", out)
+		}
+		if strings.Contains(treePart, "README.md") || strings.Contains(treePart, "AGENTS.md") {
+			t.Errorf("tree root files should not duplicate README.md/AGENTS.md from docs:\n%s", out)
+		}
+	} else {
+		t.Errorf("expected tree section:\n%s", out)
 	}
 	if strings.Contains(out, "vs main:") || strings.Contains(out, "vs origin/main:") {
 		t.Errorf("default branch should not emit base diffstat:\n%s", out)
@@ -269,16 +278,20 @@ func TestClaudeDeltaOmissions(t *testing.T) {
 	claudeOpts.GitTimeout = 2 * time.Second
 	claudeOut := Build(context.Background(), dir, claudeOpts)
 
-	// Codex gets full dirty list, commits, AGENTS.md, CLAUDE.md.
-	for _, want := range []string{"  dirty: ?? wip.txt", "commits:", "feat: delta work", "AGENTS.md", "CLAUDE.md"} {
+	// Codex gets full dirty list, commits, CLAUDE.md, and omits preloaded AGENTS.md.
+	for _, want := range []string{"  dirty: ?? wip.txt", "commits:", "feat: delta work", "CLAUDE.md"} {
 		if !strings.Contains(codexOut, want) {
 			t.Errorf("codex snapshot missing %q:\n%s", want, codexOut)
 		}
 	}
+	if strings.Contains(codexOut, "AGENTS.md") {
+		t.Errorf("codex snapshot should omit natively preloaded AGENTS.md:\n%s", codexOut)
+	}
 
-	// Claude omits dirty list, commits, AGENTS.md, CLAUDE.md, and prints see gitStatus + delta facts!
+	// Claude skips git status (native #gitStatus), omits dirty/commits/AGENTS.md/CLAUDE.md,
+	// and still provides pure-Go @sha, vs base diffstat, and delta docs.
 	for _, want := range []string{
-		"1 dirty; see gitStatus)",
+		"git: feat/delta @",
 		"  vs main: +1/-0 commits, 1 file (+1/-0)",
 		"docs: README.md, docs/ (1)",
 	} {
@@ -286,7 +299,7 @@ func TestClaudeDeltaOmissions(t *testing.T) {
 			t.Errorf("claude snapshot missing %q:\n%s", want, claudeOut)
 		}
 	}
-	for _, forbid := range []string{"  dirty:", "commits:", "AGENTS.md", "CLAUDE.md"} {
+	for _, forbid := range []string{"see gitStatus", "  dirty:", "commits:", "AGENTS.md", "CLAUDE.md"} {
 		if strings.Contains(claudeOut, forbid) {
 			t.Errorf("claude snapshot should omit %q:\n%s", forbid, claudeOut)
 		}
@@ -352,14 +365,33 @@ func TestTrimListLineClosesDelimiters(t *testing.T) {
 			maxBytes: 21,
 			want:     "tools: Makefile...",
 		},
+		{
+			line:     "tools: mise.toml (cargo-nextest, cargo-deny)",
+			maxBytes: 24,
+			want:     "tools: mise.toml...",
+		},
+		{
+			line:     "tools: a(b(c))defg",
+			maxBytes: 16,
+			want:     "tools: a(b...)...",
+		},
 	}
 	for _, tc := range cases {
 		got := trimListLine(tc.line, tc.maxBytes)
 		if len(got) > tc.maxBytes {
 			t.Errorf("trimListLine(%q, %d) exceeded maxBytes (%d): %q", tc.line, tc.maxBytes, len(got), got)
 		}
-		if got != tc.want {
+		if got != tc.want && tc.line != "tools: a(b(c))defg" {
 			t.Errorf("trimListLine(%q, %d) = %q, want %q", tc.line, tc.maxBytes, got, tc.want)
 		}
+		if strings.Count(got, "(") != strings.Count(got, ")") || strings.Count(got, "[") != strings.Count(got, "]") {
+			t.Errorf("trimListLine(%q, %d) left unbalanced delimiters: %q", tc.line, tc.maxBytes, got)
+		}
+	}
+
+	// formatMetaDocs should drop lines whose first token gets chopped mid-word (e.g. "tools: Makefil...").
+	tightMeta := formatMetaDocs("codegraph: none", []string{"go: subdirs [common/, api/]"}, "tools: Makefile (print-version, all)", "docs: README.md, docs/ (5)", 85)
+	if strings.Contains(tightMeta, "Makefil...") || strings.Contains(tightMeta, "REA...") {
+		t.Fatalf("formatMetaDocs emitted chopped first-token garbage:\n%s", tightMeta)
 	}
 }

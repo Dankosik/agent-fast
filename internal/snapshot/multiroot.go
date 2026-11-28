@@ -18,7 +18,10 @@ func probeSecondaryRoots(ctx context.Context, dirs []string, gitTimeout time.Dur
 	limit := min(maxSecondary, len(dirs))
 	extra := len(dirs) - limit
 
-	subTimeout := min(gitTimeout, 300*time.Millisecond)
+	subTimeout := gitTimeout
+	if subTimeout <= 0 {
+		subTimeout = 600 * time.Millisecond
+	}
 	results := make([]string, limit)
 	var wg sync.WaitGroup
 	wg.Add(limit)
@@ -50,7 +53,7 @@ func probeOneSecondaryRoot(ctx context.Context, dir string, timeout time.Duratio
 
 	subCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	statusOut, err := runGit(subCtx, dir, "status", "--porcelain=v1", "-b", "--untracked-files=normal", "--", ".")
+	statusOut, err := runGit(subCtx, dir, "status", "--porcelain=v1", "-b", "--untracked-files=normal")
 	if err != nil || statusOut == "" {
 		br := formatHeadLabel(meta.headBranch, meta.headDetached)
 		return fmt.Sprintf("%s (%s)", name, br)

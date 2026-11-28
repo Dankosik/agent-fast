@@ -156,7 +156,7 @@ func renderPluginRules(tools []string) string {
 	b.WriteString("## Guidelines\n\n")
 
 	step := 1
-	fmt.Fprintf(&b, "%d. **Read the `SessionStart` snapshot first**: Check the injected `[Workspace Snapshot]` (branch `@sha`, base diffstat, worktrees, `codegraph` state, toolchains, `docs:`, `tree:`, multi-root `also:`) before running `ls`, `git status`, `wt list`, or `codegraph status`.\n", step)
+	fmt.Fprintf(&b, "%d. **Read the `SessionStart` snapshot first**: Check the injected `[Workspace Snapshot (at session start)]` (branch `@sha`, base diffstat, worktrees, `codegraph` state, toolchains, `docs:`, `tree:`, multi-root `also:`) before running `ls`, `git status`, `wt list`, or `codegraph status`.\n", step)
 	step++
 	fmt.Fprintf(&b, "%d. **Pass explicit `cwd` and `toolSummary`**: Always pass absolute `cwd` (especially on Desktop 2.0) and include the host-required `toolSummary` on eager `mcp_agent-fast_fast_*` calls.\n", step)
 	step++

@@ -20,7 +20,7 @@ import (
 )
 
 // Version is set at build time via -ldflags "-X main.Version=vX.Y.Z".
-var Version = "0.2.1-dev"
+var Version = "0.3.0-dev"
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -131,7 +131,7 @@ func runSnapshot(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	fallbackCwd := strings.TrimSpace(*cwdFlag)
-	if fallbackCwd == "" && stdin == nil {
+	if fallbackCwd == "" && (stdin == nil || agentFmt == snapshot.AgentPlain) {
 		fallbackCwd, _ = os.Getwd()
 	}
 

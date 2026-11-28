@@ -44,7 +44,7 @@ Usage:
   install.sh [options]
 
 Options:
-  --version <tag>     Release tag to install (e.g. v0.2.1; env: AGENT_FAST_VERSION).
+  --version <tag>     Release tag to install (e.g. v0.3.0; env: AGENT_FAST_VERSION).
                       Defaults to the latest GitHub release.
   --bin-dir <dir>     Destination directory (default: $HOME/.local/bin; env: AGENT_FAST_BIN_DIR).
   --base-url <url>    Override base directory URL containing <archive> and SHA256SUMS
@@ -59,9 +59,9 @@ Environment:
   GITHUB_TOKEN        Optional GitHub token sent ONLY to api.github.com when resolving latest release
 
 Examples:
-  curl -fsSL https://raw.githubusercontent.com/Dankosik/agent-fast/v0.2.1/install.sh | AGENT_FAST_VERSION=v0.2.1 bash
-  ./install.sh --version v0.2.1 --bin-dir "$HOME/.local/bin"
-  ./install.sh --version v0.2.1 --dry-run
+  curl -fsSL https://raw.githubusercontent.com/Dankosik/agent-fast/v0.3.0/install.sh | AGENT_FAST_VERSION=v0.3.0 bash
+  ./install.sh --version v0.3.0 --bin-dir "$HOME/.local/bin"
+  ./install.sh --version v0.3.0 --dry-run
 EOF
 }
 
@@ -348,10 +348,10 @@ main() {
   printf '    %s install-plugin --bin %s\n' "${bin_cmd}" "${target_path}"
   printf '\n  Other agents (SessionStart / SubagentStart hooks):\n'
   printf '    %s hook-config --agent claude     # merge into ~/.claude/settings.json\n' "${bin_cmd}"
-  printf '    %s hook-config --agent codex      # merge into ~/.codex/hooks.json\n' "${bin_cmd}"
+  printf '    %s hook-config --agent codex      # merge into ~/.codex/hooks.json (then approve in Codex TUI Trust Gate)\n' "${bin_cmd}"
   printf '    %s hook-config --agent cursor     # merge into ~/.cursor/hooks.json\n' "${bin_cmd}"
   printf '    %s hook-config --agent qwen       # merge into ~/.qwen/settings.json\n' "${bin_cmd}"
-  printf '    mkdir -p ~/.config/opencode/plugins && %s hook-config --agent opencode > ~/.config/opencode/plugins/agent-fast-snapshot.mjs\n' "${bin_cmd}"
+  printf '    mkdir -p ~/.config/opencode/plugins && %s hook-config --agent opencode > ~/.config/opencode/plugins/agent-fast-snapshot.js\n' "${bin_cmd}"
 }
 
 main "$@"

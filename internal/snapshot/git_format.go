@@ -3,13 +3,18 @@ package snapshot
 import (
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/Dankosik/agent-fast/internal/budget"
 )
 
 func formatHeaderGit(primaryDir string, g gitProbeResult, opts Options, capBytes int) string {
-	header := fmt.Sprintf("[Workspace Snapshot] %s", filepath.Base(primaryDir))
+	name := filepath.Base(primaryDir)
+	if g.meta != nil && g.meta.subpath != "" && g.meta.gitRoot != "" {
+		name = fmt.Sprintf("%s (%s)", filepath.Base(g.meta.gitRoot), g.meta.subpath)
+	}
+	header := fmt.Sprintf("[Workspace Snapshot (at session start)] %s", name)
 	if len(header) > capBytes {
 		return budget.SliceUTF8Bytes(header, capBytes)
 	}
@@ -33,21 +38,15 @@ func formatHeaderGit(primaryDir string, g gitProbeResult, opts Options, capBytes
 		return strings.Join(lines, "\n")
 	}
 
-	// 1. Subpath when cwd != gitRoot.
-	if g.meta.subpath != "" {
-		subLine := "subpath: " + g.meta.subpath
-		if used+1+len(subLine) <= capBytes {
-			appendLine(subLine)
-		} else if avail := capBytes - used - 1; avail >= 16 {
-			appendLine(budget.SliceUTF8Bytes(subLine, avail-3) + "...")
-		}
-	}
-
-	// 2. git: <branch> [@<sha>] (<summary>)
+	// 1. git: <branch> [@<sha>] (<summary>)
 	branch := g.branch
 	if branch == "" {
 		if g.meta.headBranch != "" {
-			branch = g.meta.headBranch
+			if g.meta.isUnborn {
+				branch = g.meta.headBranch + " (unborn)"
+			} else {
+				branch = g.meta.headBranch
+			}
 		} else if g.meta.headDetached != "" {
 			branch = "HEAD (detached)"
 		}
@@ -75,13 +74,6 @@ func formatHeaderGit(primaryDir string, g gitProbeResult, opts Options, capBytes
 			}
 		}
 		paren := strings.Join(statusParts, ", ")
-		if opts.Agent == AgentClaude && (len(g.dirty) > 0 || g.headSHA != "") {
-			if paren != "" {
-				paren += "; see gitStatus"
-			} else {
-				paren = "see gitStatus"
-			}
-		}
 		gitLine := fmt.Sprintf("git: %s%s", branch, shaPart)
 		if paren != "" {
 			gitLine = fmt.Sprintf("%s (%s)", gitLine, paren)
@@ -93,7 +85,7 @@ func formatHeaderGit(primaryDir string, g gitProbeResult, opts Options, capBytes
 		}
 	}
 
-	// 3. vs <base>: +A/-B commits, K files (+X/-Y) (non-default branches only).
+	// 2. vs <base>: +A/-B commits[, K files (+X/-Y)] (non-default branches only).
 	if g.hasBaseDiff && g.meta.baseRef != "" {
 		diffPart := ""
 		if g.diffFiles > 0 {
@@ -107,10 +99,11 @@ func formatHeaderGit(primaryDir string, g gitProbeResult, opts Options, capBytes
 		appendLine(vsLine)
 	}
 
-	// 4. wt: up to 4 worktrees when >1.
-	if len(g.meta.worktrees) > 1 {
+	// 3. wt: capped at 130 B so long worktree lists never starve dirty:/commits:.
+	if len(g.worktrees) > 1 || (len(g.worktrees) >= 1 && g.worktreeOverflow > 0) {
 		if avail := capBytes - used - 1; avail >= 16 {
-			wtLine := formatWorktreesLine(g.meta.worktrees, avail)
+			wtCap := min(130, avail)
+			wtLine := formatWorktreesLine(g.worktrees, g.worktreeOverflow, wtCap)
 			appendLine(wtLine)
 		}
 	}
@@ -126,7 +119,7 @@ func formatHeaderGit(primaryDir string, g gitProbeResult, opts Options, capBytes
 		commitReserve = min(125, max(0, (capBytes-used)/2))
 	}
 
-	// 5. dirty: compact 1-2 lines.
+	// 4. dirty: compact file list (<=6) or top-level dir aggregation (>6).
 	if len(g.dirty) > 0 {
 		dirtyBudget := capBytes - used - 1 - commitReserve
 		if dirtyBudget >= 24 {
@@ -137,7 +130,7 @@ func formatHeaderGit(primaryDir string, g gitProbeResult, opts Options, capBytes
 		}
 	}
 
-	// 6. commits: up to 2 recent commits.
+	// 5. commits: up to 2 recent commits.
 	if len(g.commits) > 0 {
 		commitBudget := capBytes - used - 1
 		commitLines := formatCommitsLines(g.commits, commitBudget)
@@ -149,12 +142,38 @@ func formatHeaderGit(primaryDir string, g gitProbeResult, opts Options, capBytes
 	return strings.Join(lines, "\n")
 }
 
-func formatWorktreesLine(wts []worktreeInfo, maxBytes int) string {
+func formatWorktreesLine(wts []worktreeInfo, overflow int, maxBytes int) string {
 	const maxShow = 4
 	prefix := "  wt: "
-	if maxBytes <= len(prefix)+4 {
+	if len(wts) == 0 || maxBytes <= len(prefix)+4 {
 		return ""
 	}
+
+	mainName := ""
+	for _, w := range wts {
+		if w.isMain {
+			mainName = w.name
+			break
+		}
+	}
+
+	// Compute display names: trim redundant "<mainName>." prefix and disambiguate duplicates.
+	names := make([]string, len(wts))
+	counts := make(map[string]int, len(wts))
+	for i, w := range wts {
+		n := w.name
+		if !w.isMain && mainName != "" && strings.HasPrefix(n, mainName+".") && len(n) > len(mainName)+1 {
+			n = n[len(mainName)+1:]
+		}
+		names[i] = n
+		counts[n]++
+	}
+	for i, w := range wts {
+		if counts[names[i]] > 1 && !w.isMain && w.path != "" {
+			names[i] = disambiguateWorktreeName(names[i], w.path)
+		}
+	}
+
 	limit := min(maxShow, len(wts))
 	items := make([]string, 0, limit)
 	for i := 0; i < limit; i++ {
@@ -164,10 +183,27 @@ func formatWorktreesLine(wts []worktreeInfo, maxBytes int) string {
 			star = "*"
 		}
 		if w.branch != "" {
-			items = append(items, fmt.Sprintf("%s%s [%s]", w.name, star, w.branch))
+			items = append(items, fmt.Sprintf("%s%s [%s]", names[i], star, w.branch))
 		} else {
-			items = append(items, fmt.Sprintf("%s%s", w.name, star))
+			items = append(items, fmt.Sprintf("%s%s", names[i], star))
 		}
+	}
+
+	totalWTs := len(wts) + overflow
+	extraSuffix := func(shownCount, extra int) string {
+		if extra <= 0 {
+			return ""
+		}
+		if overflow > 0 {
+			// Only label as "linked" when all omitted worktrees are linked (i.e. main was not dropped).
+			for j := shownCount; j < len(wts); j++ {
+				if wts[j].isMain {
+					return fmt.Sprintf(" (+%d other)", extra)
+				}
+			}
+			return fmt.Sprintf(" (+%d linked)", extra)
+		}
+		return fmt.Sprintf(", +%d", extra)
 	}
 
 	var b strings.Builder
@@ -178,11 +214,8 @@ func formatWorktreesLine(wts []worktreeInfo, maxBytes int) string {
 		if shown > 0 {
 			sep = ", "
 		}
-		remAfter := len(wts) - (i + 1)
-		suffix := ""
-		if remAfter > 0 {
-			suffix = fmt.Sprintf(", +%d", remAfter)
-		}
+		remAfter := totalWTs - (i + 1)
+		suffix := extraSuffix(i+1, remAfter)
 		if b.Len()+len(sep)+len(it)+len(suffix) > maxBytes {
 			break
 		}
@@ -191,15 +224,162 @@ func formatWorktreesLine(wts []worktreeInfo, maxBytes int) string {
 		shown++
 	}
 	if shown == 0 {
-		return ""
+		// Always try to emit at least the current worktree (closing any open '[' cleanly).
+		suffix := extraSuffix(1, totalWTs-1)
+		avail := maxBytes - len(prefix) - len(suffix)
+		if avail < 12 {
+			return ""
+		}
+		trimmed := trimListLine(items[0], avail)
+		if trimmed == "" {
+			return ""
+		}
+		b.WriteString(trimmed)
+		b.WriteString(suffix)
+		return b.String()
 	}
-	if extra := len(wts) - shown; extra > 0 {
-		b.WriteString(fmt.Sprintf(", +%d", extra))
+	if extra := totalWTs - shown; extra > 0 {
+		b.WriteString(extraSuffix(shown, extra))
 	}
 	return b.String()
 }
 
+func disambiguateWorktreeName(name, wtPath string) string {
+	slash := filepath.ToSlash(wtPath)
+	switch {
+	case strings.Contains(slash, "/.codex/worktrees/"):
+		return "codex/" + name
+	case strings.Contains(slash, "/.claude/worktrees/"):
+		return ".claude/" + name
+	default:
+		parent := filepath.Base(filepath.Dir(wtPath))
+		if parent != "" && parent != "." && parent != "/" {
+			return parent + "/" + name
+		}
+		return name
+	}
+}
+
 func formatDirtyLines(dirty []string, maxBytes int) []string {
+	if len(dirty) == 0 {
+		return nil
+	}
+	if len(dirty) > 6 {
+		if agg := formatDirtyAggregated(dirty, maxBytes); agg != "" {
+			return []string{agg}
+		}
+		return nil
+	}
+	return formatDirtyFileList(dirty, maxBytes)
+}
+
+func formatDirtyAggregated(dirty []string, maxBytes int) string {
+	prefix := fmt.Sprintf("  dirty: %d files (", len(dirty))
+	if maxBytes < len(prefix)+5 {
+		short := fmt.Sprintf("  dirty: %d files", len(dirty))
+		if len(short) <= maxBytes {
+			return short
+		}
+		return ""
+	}
+
+	counts := make(map[string]int)
+	for _, entry := range dirty {
+		counts[dirtyEntryBucket(entry)]++
+	}
+
+	type bucket struct {
+		name  string
+		count int
+	}
+	buckets := make([]bucket, 0, len(counts))
+	for k, v := range counts {
+		buckets = append(buckets, bucket{name: k, count: v})
+	}
+	sort.Slice(buckets, func(i, j int) bool {
+		if buckets[i].count != buckets[j].count {
+			return buckets[i].count > buckets[j].count
+		}
+		return buckets[i].name < buckets[j].name
+	})
+
+	if len(buckets) == 1 && buckets[0].name == "root" {
+		line := fmt.Sprintf("  dirty: %d files (root)", len(dirty))
+		if len(line) <= maxBytes {
+			return line
+		}
+		return fmt.Sprintf("  dirty: %d files", len(dirty))
+	}
+
+	dirtyRemClosing := func(shownCount int) string {
+		rem := len(buckets) - shownCount
+		if rem <= 0 {
+			return ")"
+		}
+		hasRoot := false
+		for j := shownCount; j < len(buckets); j++ {
+			if buckets[j].name == "root" {
+				hasRoot = true
+				break
+			}
+		}
+		if hasRoot {
+			return fmt.Sprintf(", +%d more)", rem)
+		}
+		if rem == 1 {
+			return ", +1 dir)"
+		}
+		return fmt.Sprintf(", +%d dirs)", rem)
+	}
+
+	var b strings.Builder
+	b.WriteString(prefix)
+	const maxBuckets = 5
+	limit := min(maxBuckets, len(buckets))
+	shown := 0
+	for i := 0; i < limit; i++ {
+		bk := buckets[i]
+		part := fmt.Sprintf("%s %d", bk.name, bk.count)
+		sep := ""
+		if shown > 0 {
+			sep = ", "
+		}
+		closing := dirtyRemClosing(i + 1)
+		if b.Len()+len(sep)+len(part)+len(closing) > maxBytes {
+			break
+		}
+		b.WriteString(sep)
+		b.WriteString(part)
+		shown++
+	}
+	if shown == 0 {
+		short := fmt.Sprintf("  dirty: %d files", len(dirty))
+		if len(short) <= maxBytes {
+			return short
+		}
+		return ""
+	}
+	b.WriteString(dirtyRemClosing(shown))
+	return b.String()
+}
+
+func dirtyEntryBucket(entry string) string {
+	path := strings.TrimSpace(entry)
+	if idx := strings.IndexByte(path, ' '); idx > 0 {
+		path = strings.TrimSpace(path[idx+1:])
+	}
+	if arrow := strings.Index(path, " -> "); arrow >= 0 {
+		path = strings.TrimSpace(path[arrow+4:])
+	}
+	path = strings.Trim(path, `"`)
+	path = filepath.ToSlash(path)
+	if slash := strings.IndexByte(path, '/'); slash > 0 {
+		return path[:slash+1]
+	}
+	return "root"
+}
+
+func formatDirtyFileList(dirty []string, maxBytes int) []string {
 	const (
 		maxEntries = 8
 		line1Pref  = "  dirty: "

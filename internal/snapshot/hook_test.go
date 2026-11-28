@@ -45,7 +45,7 @@ func TestMultiRootBuildAndWorkspaceDirs(t *testing.T) {
 
 	subPayload := fmt.Sprintf(`{"cwd":%q,"workspacePaths":[],"conversationId":"sub-1"}`, repoA)
 	subRaw := RunHook(context.Background(), strings.NewReader(subPayload), AgentAuto, "", DefaultOptions())
-	if !strings.Contains(subRaw, "[Workspace Snapshot] repo-a") {
+	if !strings.Contains(subRaw, "[Workspace Snapshot (at session start)] repo-a") {
 		t.Fatalf("expected Antigravity subagent with empty workspacePaths to use cwd, got: %s", subRaw)
 	}
 
@@ -73,7 +73,7 @@ func TestMultiRootBuildAndWorkspaceDirs(t *testing.T) {
 		t.Fatalf("multi-root snapshot exceeded 1500 B: %d\n%s", len(text), text)
 	}
 	for _, wantSub := range []string{
-		"[Workspace Snapshot] repo-a",
+		"[Workspace Snapshot (at session start)] repo-a",
 		"also:",
 		"repo-b (main, clean)",
 		"repo-c (feat/x, 1 dirty)",
@@ -287,5 +287,64 @@ func TestParseAgentFormatAndHookOutputContracts(t *testing.T) {
 	}
 	if len(subResp.HookSpecificOutput.AdditionalContext) == 0 || len(subResp.HookSpecificOutput.AdditionalContext) > DefaultCompactMaxBytes {
 		t.Fatalf("unexpected compact additionalContext length: %d", len(subResp.HookSpecificOutput.AdditionalContext))
+	}
+}
+
+func TestHookResumeForkFilterDetectAgentAndFastPlainStdin(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/hooktest\n\ngo 1.24\n")
+
+	// 1. source=resume and source=fork must fail-open empty to preserve prompt cache.
+	for _, src := range []string{"resume", "fork"} {
+		payload := fmt.Sprintf(`{"cwd":%q,"session_id":"s1","hook_event_name":"SessionStart","source":%q}`, dir, src)
+		got := RunHook(context.Background(), strings.NewReader(payload), AgentClaude, "", DefaultOptions())
+		if got != "{}\n" {
+			t.Fatalf("source=%s expected empty fail-open '{}\\n', got %q", src, got)
+		}
+	}
+	// source=startup and source=compact must emit a snapshot.
+	for _, src := range []string{"startup", "compact"} {
+		payload := fmt.Sprintf(`{"cwd":%q,"session_id":"s1","hook_event_name":"SessionStart","source":%q}`, dir, src)
+		got := RunHook(context.Background(), strings.NewReader(payload), AgentCodex, "", DefaultOptions())
+		if !strings.Contains(got, "Workspace Snapshot") {
+			t.Fatalf("source=%s expected snapshot, got %q", src, got)
+		}
+	}
+
+	// 2. DetectAgent must not misclassify Codex/Qwen/generic snake_case payloads as AgentClaude.
+	detectCases := []struct {
+		name    string
+		payload HookPayload
+		want    AgentFormat
+	}{
+		{"cursor", HookPayload{CursorVersion: "1.0", SessionID: "s"}, AgentCursor},
+		{"agy", HookPayload{ConversationID: "c1"}, AgentAgy},
+		{"codex-transcript", HookPayload{SessionID: "s1", TranscriptPath: "/Users/me/.codex/sessions/x.jsonl"}, AgentCodex},
+		{"qwen-transcript", HookPayload{SessionID: "s1", TranscriptPath: "/Users/me/.qwen/chats/x.json"}, AgentQwen},
+		{"claude-transcript", HookPayload{SessionID: "s1", TranscriptPath: "/Users/me/.claude/projects/x.jsonl"}, AgentClaude},
+		{"claude-perm-mode", HookPayload{SessionID: "s1", PermissionMode: "default"}, AgentClaude},
+		{"generic-snake", HookPayload{SessionID: "s1", HookEventNameSnake: "SessionStart"}, AgentQwen},
+	}
+	for _, tc := range detectCases {
+		if got := tc.payload.DetectAgent(); got != tc.want {
+			t.Errorf("DetectAgent(%s) = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	// 3. Explicit --cwd + plain/opencode must NOT block 250ms waiting on an open idle stdin pipe.
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	defer pw.Close()
+
+	for _, ag := range []AgentFormat{AgentPlain, AgentOpenCode} {
+		start := time.Now()
+		got := RunHook(context.Background(), pr, ag, dir, DefaultOptions())
+		elapsed := time.Since(start)
+		if !strings.Contains(got, "[Workspace Snapshot (at session start)]") {
+			t.Fatalf("%s expected snapshot output, got %q", ag, got)
+		}
+		if elapsed >= 150*time.Millisecond {
+			t.Fatalf("%s stalled waiting on idle stdin pipe: %v", ag, elapsed)
+		}
 	}
 }

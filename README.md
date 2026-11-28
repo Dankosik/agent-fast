@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/Dankosik/agent-fast/main/.github/assets/logo.png" alt="agent-fast logo" width="160" />
+</p>
+
 <h1 align="center">agent-fast</h1>
 
 <p align="center">
@@ -9,7 +13,15 @@
   <a href="https://github.com/Dankosik/agent-fast/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/Dankosik/agent-fast"></a>
   <img alt="Go >= 1.24" src="https://img.shields.io/badge/go-%3E%3D1.24-00ADD8">
   <img alt="Dependencies 0" src="https://img.shields.io/badge/dependencies-0-brightgreen">
-  <img alt="License MIT" src="https://img.shields.io/badge/license-MIT-blue">
+  <a href="LICENSE"><img alt="License MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
+</p>
+
+<p align="center">
+  <a href="#why-agent-fast">Why</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#what-gets-injected">What Gets Injected</a> ·
+  <a href="#setup-per-agent">Setup per Agent</a> ·
+  <a href="#benchmarks">Benchmarks</a>
 </p>
 
 ---

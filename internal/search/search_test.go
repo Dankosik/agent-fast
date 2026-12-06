@@ -688,3 +688,33 @@ func TestServerSideClamping(t *testing.T) {
 		t.Fatalf("expected error for %d queries, got: %+v", len(tooMany), overQ)
 	}
 }
+
+func TestGoContentFallbackCappedFooter(t *testing.T) {
+	dir := t.TempDir()
+	var buf strings.Builder
+	for i := 1; i <= 5; i++ {
+		fmt.Fprintf(&buf, "row %d HIT\n", i)
+	}
+	target := filepath.Join(dir, "hits.txt")
+	if err := os.WriteFile(target, []byte(buf.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Strictly more matches than maxRes (5 > 3) emits the capped footer.
+	cappedOut, err := runGoContentFallback(context.Background(), true, Query{Pattern: "HIT"}, target, dir, "content", true, 0, 3)
+	if err != nil {
+		t.Fatalf("runGoContentFallback capped error: %v", err)
+	}
+	if !strings.Contains(cappedOut, "... [capped at maxResults=3]") || strings.Contains(cappedOut, "row 4 HIT") {
+		t.Fatalf("expected 3 hits + capped footer, got:\n%s", cappedOut)
+	}
+
+	// Exactly maxRes matches (5 == 5) must NOT emit the capped footer.
+	exactOut, err := runGoContentFallback(context.Background(), true, Query{Pattern: "HIT"}, target, dir, "content", true, 0, 5)
+	if err != nil {
+		t.Fatalf("runGoContentFallback exact error: %v", err)
+	}
+	if strings.Contains(exactOut, "[capped at maxResults=") || !strings.Contains(exactOut, "row 5 HIT") {
+		t.Fatalf("expected exact 5 hits without capped footer, got:\n%s", exactOut)
+	}
+}

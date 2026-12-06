@@ -177,6 +177,7 @@ func runGoContentFallback(ctx context.Context, fixed bool, q Query, target, base
 
 	var out []string
 	matches := 0
+	capped := false
 	for _, absPath := range files {
 		if ctx.Err() != nil {
 			break
@@ -204,23 +205,32 @@ func runGoContentFallback(ctx context.Context, fixed bool, q Query, target, base
 			}
 			switch mode {
 			case "files_with_matches":
-				out = append(out, rel)
-				matches++
+				if matches >= maxRes {
+					capped = true
+				} else {
+					out = append(out, rel)
+					matches++
+				}
 			case "count":
-				out = append(out, fmt.Sprintf("%s:%d", rel, len(locs)))
-				matches++
+				if matches >= maxRes {
+					capped = true
+				} else {
+					out = append(out, fmt.Sprintf("%s:%d", rel, len(locs)))
+					matches++
+				}
 			default:
 				for _, loc := range locs {
+					if matches >= maxRes {
+						capped = true
+						break
+					}
 					lineNum := 1 + strings.Count(text[:loc[0]], "\n")
 					snippet := strings.ReplaceAll(text[loc[0]:loc[1]], "\n", "\\n")
 					out = append(out, fmt.Sprintf("%s:%d:%s", rel, lineNum, snippet))
 					matches++
-					if matches >= maxRes {
-						break
-					}
 				}
 			}
-			if matches >= maxRes {
+			if capped {
 				break
 			}
 			continue
@@ -244,6 +254,10 @@ func runGoContentFallback(ctx context.Context, fixed bool, q Query, target, base
 			}
 			fileMatchCount++
 			if mode == "content" {
+				if matches >= maxRes {
+					capped = true
+					break
+				}
 				start := max(0, i-ctxLines)
 				end := min(len(fileLines)-1, i+ctxLines)
 				for k := start; k <= end; k++ {
@@ -254,27 +268,39 @@ func runGoContentFallback(ctx context.Context, fixed bool, q Query, target, base
 					out = append(out, fmt.Sprintf("%s:%d%s%s", rel, k+1, sep, fileLines[k]))
 				}
 				matches++
-				if matches >= maxRes {
-					break
-				}
 			}
 		}
 
+		if capped {
+			break
+		}
 		if fileMatchCount > 0 {
 			if mode == "files_with_matches" {
+				if matches >= maxRes {
+					capped = true
+					break
+				}
 				out = append(out, rel)
 				matches++
 			} else if mode == "count" {
+				if matches >= maxRes {
+					capped = true
+					break
+				}
 				out = append(out, fmt.Sprintf("%s:%d", rel, fileMatchCount))
 				matches++
 			}
 		}
-		if matches >= maxRes {
-			break
-		}
 	}
 
-	return strings.Join(out, "\n"), nil
+	result := strings.Join(out, "\n")
+	if capped {
+		if result != "" {
+			result += "\n"
+		}
+		result += fmt.Sprintf("... [capped at maxResults=%d]", maxRes)
+	}
+	return result, nil
 }
 
 func isBinarySample(data []byte) bool {

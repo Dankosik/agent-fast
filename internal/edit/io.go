@@ -102,14 +102,21 @@ func cleanupCreatedDirs(dirs []string) {
 	}
 }
 
-func runVerify(ctx context.Context, spec *VerifySpec, baseCwd string, maxBytes int) (string, bool) {
-	timeout := DefaultVerifyTimeout
-	if spec.TimeoutSec > 0 {
-		timeout = time.Duration(spec.TimeoutSec) * time.Second
-		if timeout > MaxVerifyTimeout {
-			timeout = MaxVerifyTimeout
-		}
+const verifyWaitDelay = 2 * time.Second
+
+func clampVerifyTimeout(timeoutSec int) time.Duration {
+	if timeoutSec <= 0 {
+		return DefaultVerifyTimeout
 	}
+	maxSec := int(MaxVerifyTimeout / time.Second)
+	if timeoutSec > maxSec {
+		return MaxVerifyTimeout
+	}
+	return time.Duration(timeoutSec) * time.Second
+}
+
+func runVerify(ctx context.Context, spec *VerifySpec, baseCwd string, maxBytes int) (string, bool) {
+	timeout := clampVerifyTimeout(spec.TimeoutSec)
 	runDir := baseCwd
 	if strings.TrimSpace(spec.Cwd) != "" {
 		if filepath.IsAbs(spec.Cwd) {
@@ -124,6 +131,7 @@ func runVerify(ctx context.Context, spec *VerifySpec, baseCwd string, maxBytes i
 
 	start := time.Now()
 	cmd := exec.CommandContext(vCtx, "sh", "-c", spec.Command)
+	configureVerifyCmd(cmd)
 	cmd.Dir = runDir
 	cmd.Env = budget.EnrichedEnviron()
 	var combined bytes.Buffer

@@ -19,8 +19,11 @@ const (
 	MaxFilesPerCall      = 50
 	DefaultVerifyTimeout = 45 * time.Second
 	MaxVerifyTimeout     = 120 * time.Second
-	DefaultMaxVerify     = 3500
+	MinVerifyBytes       = 300
+	DefaultMaxVerify     = 6500
 	MaxVerifyBytes       = 7500
+
+	bestEffortBatchHint = "Hint: retry with bestEffort: true to commit valid files in >=3-file batches."
 )
 
 // Hunk describes one exact text replacement inside a file.
@@ -183,7 +186,11 @@ func Run(ctx context.Context, input Input, defaultCwd string) Result {
 	}
 
 	if len(planErrors) > 0 && !input.BestEffort {
-		msg := fmt.Sprintf("Atomic edit aborted (0 files modified; %d error(s)):\n%s", len(planErrors), strings.Join(planErrors, "\n"))
+		header := fmt.Sprintf("Atomic edit aborted (0 files modified; %d error(s)):", len(planErrors))
+		if len(edits) >= 3 {
+			header += "\n" + bestEffortBatchHint
+		}
+		msg := header + "\n" + strings.Join(planErrors, "\n")
 		return Result{Text: budget.TruncateUTF8(msg, budget.DefaultInlineMaxBytes), IsError: true}
 	}
 
@@ -214,6 +221,9 @@ func Run(ctx context.Context, input Input, defaultCwd string) Result {
 			if !input.BestEffort {
 				rollbackWrites(committed)
 				msg := fmt.Sprintf("Atomic write failed on %s (%v); rolled back %d file(s).", p.relPath, err, len(committed))
+				if len(edits) >= 3 {
+					msg += "\n" + bestEffortBatchHint
+				}
 				return Result{Text: budget.TruncateUTF8(msg, budget.DefaultInlineMaxBytes), IsError: true}
 			}
 			writeErrors = append(writeErrors, fmt.Sprintf("- %s: write failed: %v", p.relPath, err))
@@ -252,16 +262,7 @@ func Run(ctx context.Context, input Input, defaultCwd string) Result {
 	verifyText := ""
 
 	if verifySpec != nil && (len(allErrors) == 0 || (input.BestEffort && len(committed) > 0)) {
-		maxVerify := input.MaxVerifyChars
-		if maxVerify <= 0 {
-			maxVerify = DefaultMaxVerify
-		}
-		if maxVerify < 300 {
-			maxVerify = 300
-		}
-		if maxVerify > MaxVerifyBytes {
-			maxVerify = MaxVerifyBytes
-		}
+		maxVerify := clampMaxVerifyChars(input.MaxVerifyChars)
 		verifyText, verifyFailed = runVerify(ctx, verifySpec, baseCwd, maxVerify)
 	}
 
@@ -344,6 +345,19 @@ func parseVerify(raw json.RawMessage, timeoutSec int) (*VerifySpec, error) {
 		spec.TimeoutSec = timeoutSec
 	}
 	return &spec, nil
+}
+
+func clampMaxVerifyChars(maxVerify int) int {
+	if maxVerify <= 0 {
+		return DefaultMaxVerify
+	}
+	if maxVerify < MinVerifyBytes {
+		return MinVerifyBytes
+	}
+	if maxVerify > MaxVerifyBytes {
+		return MaxVerifyBytes
+	}
+	return maxVerify
 }
 
 func resolveBaseCwd(explicitCwd, defaultCwd string, edits []FileEdit) (string, error) {

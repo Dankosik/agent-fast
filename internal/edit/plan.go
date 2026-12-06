@@ -284,16 +284,29 @@ func isBinaryBytes(b []byte) bool {
 	return false
 }
 
+const (
+	closestHintMinLines = 6
+	closestHintMaxLines = 16
+	closestHintMaxLineB = 120
+	closestHintMaxBytes = 1400
+)
+
 func buildClosestLineHint(normText string, lineStarts []int, target string, startLine, endLine int) string {
 	lines := strings.Split(normText, "\n")
+	if len(lines) > 1 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
 	if len(lines) == 0 {
 		return ""
 	}
-	targetLines := strings.Split(strings.TrimSpace(target), "\n")
+	rawTargetLines := strings.Split(target, "\n")
+	targetLineCount := len(rawTargetLines)
 	anchor := ""
-	for _, tl := range targetLines {
+	anchorIdx := 0
+	for idx, tl := range rawTargetLines {
 		if trimmed := strings.TrimSpace(tl); len(trimmed) > len(anchor) {
 			anchor = trimmed
+			anchorIdx = idx
 		}
 	}
 	if anchor == "" {
@@ -333,18 +346,86 @@ func buildClosestLineHint(normText string, lineStarts []int, target string, star
 	if bestLine < 0 || bestScore < 4 {
 		return ""
 	}
-	lo := max(0, bestLine-1)
-	hi := min(len(lines)-1, bestLine+2)
-	var b strings.Builder
-	fmt.Fprintf(&b, "  closest match near L%d:", bestLine+1)
+
+	win := max(closestHintMinLines, min(targetLineCount+4, closestHintMaxLines))
+	lo, hi := computeHintWindow(len(lines), bestLine, win, targetLineCount, anchorIdx)
+
+	header := fmt.Sprintf("  closest match near L%d:", bestLine+1)
+	entries := make([]string, hi-lo+1)
+	totalLen := len(header)
 	for i := lo; i <= hi; i++ {
 		snippet := lines[i]
-		if len(snippet) > 120 {
-			snippet = budget.SliceUTF8Bytes(snippet, 117) + "..."
+		if len(snippet) > closestHintMaxLineB {
+			snippet = budget.SliceUTF8Bytes(snippet, closestHintMaxLineB-3) + "..."
 		}
-		fmt.Fprintf(&b, "\n    L%d: %s", i+1, snippet)
+		entry := fmt.Sprintf("\n    L%d: %s", i+1, snippet)
+		entries[i-lo] = entry
+		totalLen += len(entry)
 	}
-	return b.String()
+
+	// Keep the hint within closestHintMaxBytes by trimming the lines farthest from bestLine.
+	startIdx := 0
+	endIdx := len(entries) - 1
+	bestOffset := bestLine - lo
+	for totalLen > closestHintMaxBytes && startIdx < endIdx {
+		distLo := bestOffset - startIdx
+		distHi := endIdx - bestOffset
+		if distLo >= distHi && startIdx < bestOffset {
+			totalLen -= len(entries[startIdx])
+			startIdx++
+		} else if endIdx > bestOffset {
+			totalLen -= len(entries[endIdx])
+			endIdx--
+		} else {
+			totalLen -= len(entries[startIdx])
+			startIdx++
+		}
+	}
+
+	var b strings.Builder
+	b.Grow(totalLen)
+	b.WriteString(header)
+	for i := startIdx; i <= endIdx; i++ {
+		b.WriteString(entries[i])
+	}
+	return budget.TruncateUTF8(b.String(), closestHintMaxBytes)
+}
+
+func computeHintWindow(numLines, bestLine, win, targetLineCount, anchorIdx int) (int, int) {
+	span := win - 1
+	var before, after int
+	if targetLineCount <= win {
+		pad := win - targetLineCount
+		before = anchorIdx + pad/2
+		after = span - before
+	} else {
+		halfBefore := span / 2
+		halfAfter := span - halfBefore
+		tailLines := targetLineCount - 1 - anchorIdx
+		switch {
+		case anchorIdx < halfBefore:
+			before = min(halfBefore, anchorIdx+2)
+			after = span - before
+		case tailLines < halfAfter:
+			after = min(halfAfter, tailLines+2)
+			before = span - after
+		default:
+			before = halfBefore
+			after = halfAfter
+		}
+	}
+
+	lo := bestLine - before
+	hi := bestLine + after
+	if lo < 0 {
+		hi = min(numLines-1, hi+(-lo))
+		lo = 0
+	}
+	if hi >= numLines {
+		lo = max(0, lo-(hi-(numLines-1)))
+		hi = numLines - 1
+	}
+	return lo, hi
 }
 
 func tokenizeWords(s string) []string {

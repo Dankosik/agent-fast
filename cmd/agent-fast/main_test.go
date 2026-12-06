@@ -173,6 +173,43 @@ func TestCmdSnapshotCompactAndAgents(t *testing.T) {
 		t.Fatalf("expected --export-env to populate CLAUDE_ENV_FILE: err=%v raw=%q", err, string(envRaw))
 	}
 
+	// Antigravity SessionStart payload emits injectSteps JSON, suppresses AGENTS.md/GEMINI.md,
+	// and never emits dotdirs:.
+	mustWrite("GEMINI.md", "# gemini\n")
+	mustWrite(".agents/skills/demo/SKILL.md", "# skill\n")
+	mustWrite(".claude/settings.json", "{}\n")
+	mustWrite(".codex/config.toml", "")
+	agyPayload, _ := json.Marshal(map[string]any{
+		"conversationId": "conv-1",
+		"workspacePaths": []string{dir},
+	})
+	var agyOut bytes.Buffer
+	if code := runSnapshot([]string{"--agent", "agy"}, bytes.NewReader(agyPayload), &agyOut, &errBuf); code != 0 {
+		t.Fatalf("agy snapshot exit %d", code)
+	}
+	var agyParsed struct {
+		InjectSteps []struct {
+			SystemMessage struct {
+				SystemMessage string `json:"systemMessage"`
+			} `json:"systemMessage"`
+		} `json:"injectSteps"`
+	}
+	if err := json.Unmarshal(agyOut.Bytes(), &agyParsed); err != nil {
+		t.Fatalf("agy snapshot invalid JSON: %v\n%s", err, agyOut.String())
+	}
+	if len(agyParsed.InjectSteps) != 1 {
+		t.Fatalf("expected 1 agy injectStep, got %d:\n%s", len(agyParsed.InjectSteps), agyOut.String())
+	}
+	agyText := agyParsed.InjectSteps[0].SystemMessage.SystemMessage
+	if !strings.HasPrefix(agyText, "[Workspace Snapshot (at session start)]") {
+		t.Fatalf("unexpected agy snapshot header:\n%s", agyText)
+	}
+	for _, forbid := range []string{"AGENTS.md", "GEMINI.md", "dotdirs:"} {
+		if strings.Contains(agyText, forbid) {
+			t.Errorf("agy snapshot should omit %q:\n%s", forbid, agyText)
+		}
+	}
+
 	// Fail open on invalid flags or unknown agent.
 	for _, badArgs := range [][]string{{"--unknown-flag"}, {"--agent", "nonexistent"}} {
 		var badOut bytes.Buffer

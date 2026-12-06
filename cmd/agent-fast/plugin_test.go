@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -29,7 +30,25 @@ func TestWritePluginBundle(t *testing.T) {
 	}
 
 	mcpRaw, _ := os.ReadFile(filepath.Join(dir, "mcp_config.json"))
-	if !strings.Contains(string(mcpRaw), `"eager": true`) {
+	var mcpDoc struct {
+		MCPServers map[string]struct {
+			Command string                     `json:"command"`
+			Args    []string                   `json:"args"`
+			Tools   map[string]map[string]bool `json:"tools"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(mcpRaw, &mcpDoc); err != nil {
+		t.Fatalf("failed to parse mcp_config.json: %v", err)
+	}
+	fastSrv, ok := mcpDoc.MCPServers["fast"]
+	if !ok {
+		t.Fatalf("expected mcpServers.fast in mcp_config.json:\n%s", string(mcpRaw))
+	}
+	wantArgs := []string{"mcp", "--schema-compat", "minimal"}
+	if !reflect.DeepEqual(fastSrv.Args, wantArgs) {
+		t.Fatalf("mcp_config.json args = %v, want %v", fastSrv.Args, wantArgs)
+	}
+	if !fastSrv.Tools["batch_search"]["eager"] || !fastSrv.Tools["apply_edits"]["eager"] {
 		t.Fatalf("expected eager tools in mcp_config.json:\n%s", string(mcpRaw))
 	}
 
@@ -58,6 +77,12 @@ func TestWritePluginBundle(t *testing.T) {
 
 	rulesRaw, _ := os.ReadFile(filepath.Join(dir, "rules", "AGENTS.md"))
 	rules := string(rulesRaw)
+	if len(rules) > 2600 {
+		t.Errorf("rules/AGENTS.md bloated beyond 2600 B: %d B\n%s", len(rules), rules)
+	}
+	if strings.Contains(rules, "fuzzy") {
+		t.Errorf("rules/AGENTS.md should not mention fuzzy:\n%s", rules)
+	}
 	for _, want := range []string{
 		"codegraph: ready",
 		"codegraph_explore",
@@ -66,11 +91,24 @@ func TestWritePluginBundle(t *testing.T) {
 		">10 KB spill",
 		"stat-first",
 		"batch_search",
+		"rev-list",
+		"grep",
+		"worktree list",
+		"stash list",
+		"ls-tree",
+		"merge-base",
 		">=2 `edit_file`",
 		">=2 `write_file`",
 		"edit + verify",
 		"2.0-2.7s/call",
 		"apply_edits",
+		"bestEffort: true",
+		">=3 files",
+		"atomic abort",
+		"<=30s",
+		"cargo check -p <crate>",
+		"snapshotted workspace repo",
+		"sibling repos",
 		"rtk",
 		"base SHA",
 		"worktree path",
@@ -86,6 +124,23 @@ func TestWritePluginBundleToolSubset(t *testing.T) {
 	if err := writePluginBundle(dir, "/usr/local/bin/agent-fast", []string{"batch_search"}); err != nil {
 		t.Fatal(err)
 	}
+	mcpRaw, err := os.ReadFile(filepath.Join(dir, "mcp_config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mcpDoc struct {
+		MCPServers map[string]struct {
+			Args []string `json:"args"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(mcpRaw, &mcpDoc); err != nil {
+		t.Fatalf("failed to parse mcp_config.json: %v", err)
+	}
+	wantArgs := []string{"mcp", "--schema-compat", "minimal", "--tools", "batch_search"}
+	if !reflect.DeepEqual(mcpDoc.MCPServers["fast"].Args, wantArgs) {
+		t.Fatalf("subset mcp_config.json args = %v, want %v", mcpDoc.MCPServers["fast"].Args, wantArgs)
+	}
+
 	rulesRaw, err := os.ReadFile(filepath.Join(dir, "rules", "AGENTS.md"))
 	if err != nil {
 		t.Fatal(err)

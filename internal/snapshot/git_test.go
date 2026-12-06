@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -546,5 +548,80 @@ func TestCommitsSkipsBoilerplateMergeCommits(t *testing.T) {
 	outSingle := Build(context.Background(), dir, opts)
 	if !strings.Contains(outSingle, "Merge branch 'squashed-fix' notes") {
 		t.Errorf("commits: should retain 1-parent commit even with Merge prefix:\n%s", outSingle)
+	}
+}
+
+func TestAgySkipsGitLogSpawnWithoutCodeGraph(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX wrapper script test")
+	}
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not in PATH")
+	}
+
+	dir := t.TempDir()
+	writeTestFile(t, filepath.Join(dir, "main.go"), "package main\n")
+	runGitTest(t, dir, "init", "-b", "main")
+	runGitTest(t, dir, "add", "main.go")
+	runGitTest(t, dir, "commit", "-m", "feat: initial")
+	writeTestFile(t, filepath.Join(dir, "wip.txt"), "dirty\n")
+
+	binDir := t.TempDir()
+	logFile := filepath.Join(binDir, "git-calls.log")
+	wrapper := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nexec %q \"$@\"\n", logFile, realGit)
+	wrapperPath := filepath.Join(binDir, "git")
+	if err := os.WriteFile(wrapperPath, []byte(wrapper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	opts := DefaultOptions()
+	opts.Agent = AgentAgy
+	opts.GitTimeout = 2 * time.Second
+
+	// 1. Without .codegraph/: AgentAgy spawns git status (for dirty:) and MUST NOT spawn git log.
+	outNoCG := Build(context.Background(), dir, opts)
+	if !strings.Contains(outNoCG, "  dirty: ?? wip.txt") || strings.Contains(outNoCG, "commits:") {
+		t.Fatalf("unexpected agy snapshot without codegraph:\n%s", outNoCG)
+	}
+	rawCalls, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("expected git wrapper log: %v", err)
+	}
+	callsNoCG := string(rawCalls)
+	if !strings.Contains(callsNoCG, " status --porcelain=v1") {
+		t.Errorf("expected AgentAgy to invoke git status, got calls:\n%s", callsNoCG)
+	}
+	if strings.Contains(callsNoCG, " log ") {
+		t.Errorf("AgentAgy without .codegraph/ must NOT spawn git log, got calls:\n%s", callsNoCG)
+	}
+
+	// 2. With .codegraph/: AgentAgy spawns lightweight `git log -n 1 --format=%h %ct` (not -n 6)
+	//    to evaluate codegraph freshness, while still omitting commits: from output.
+	if err := os.WriteFile(logFile, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(dir, ".codegraph", "codegraph.db")
+	writeTestFile(t, dbPath, "sqlite-data")
+	future := time.Now().Add(5 * time.Second)
+	if err := os.Chtimes(dbPath, future, future); err != nil {
+		t.Fatal(err)
+	}
+
+	outWithCG := Build(context.Background(), dir, opts)
+	if !strings.Contains(outWithCG, "codegraph: ready\n") || strings.Contains(outWithCG, "commits:") {
+		t.Fatalf("unexpected agy snapshot with codegraph:\n%s", outWithCG)
+	}
+	rawCallsCG, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("expected git wrapper log with codegraph: %v", err)
+	}
+	callsWithCG := string(rawCallsCG)
+	if !strings.Contains(callsWithCG, " log -n 1 --format=%h %ct") {
+		t.Errorf("expected AgentAgy with .codegraph/ to spawn lightweight git log -n 1, got calls:\n%s", callsWithCG)
+	}
+	if strings.Contains(callsWithCG, " log -n 6 ") {
+		t.Errorf("AgentAgy with .codegraph/ must not spawn full git log -n 6, got calls:\n%s", callsWithCG)
 	}
 }

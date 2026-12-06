@@ -170,22 +170,39 @@ func TestTreeNonDotFirstDotdirCollapseIgnoreAndSymlinks(t *testing.T) {
 	info := probeTree(context.Background(), dir, false)
 	rendered := formatTree(info, 1200, false)
 
-	// Code dirs (and symlinked dir) must appear, never crowded out by dotdirs.
+	// Code dirs (and symlinked dir) must appear, never crowded out by dotdirs,
+	// and no trailing dotdirs: summary line should be emitted.
 	for _, want := range []string{
 		"  crates/ [api/]",
 		"  internal/ [core/]",
 		"  linked-rules/ [r1.md]",
 		"  src/ [main.ts]",
 		"Cargo.toml, Makefile, .env.example",
-		"  dotdirs: .github/, .agents/, .claude/, .codex/, +1",
 	} {
 		if !strings.Contains(rendered, want) {
 			t.Errorf("tree missing %q:\n%s", want, rendered)
 		}
 	}
-	for _, forbid := range []string{".artifacts", ".sqlx", ".tmp", ".mise", ".env,", ".env.local", ".tsbuildinfo", "..repo-backup", "..wip.patch", ".eslintcache", "README.md", "AGENTS.md", "Cargo.lock", "LICENSE", "CHANGELOG.md", "SECURITY.md", ".gitignore"} {
+	for _, forbid := range []string{
+		"dotdirs:", ".claude/", ".codex/", ".cursor/",
+		".artifacts", ".sqlx", ".tmp", ".mise", ".env,", ".env.local",
+		".tsbuildinfo", "..repo-backup", "..wip.patch", ".eslintcache",
+		"README.md", "AGENTS.md", "Cargo.lock", "LICENSE", "CHANGELOG.md", "SECURITY.md", ".gitignore",
+	} {
 		if strings.Contains(rendered, forbid) {
 			t.Errorf("tree should filter %q:\n%s", forbid, rendered)
+		}
+	}
+
+	// Regular code dirs receive the reclaimed tree budget (no dotReserve subtracted).
+	tightCap := len(rendered)
+	tightRendered := formatTree(info, tightCap, false)
+	if strings.Contains(tightRendered, "dotdirs:") || strings.Contains(tightRendered, "more dirs") {
+		t.Fatalf("tight tree (cap=%d B) must keep all regular dirs without dotdirs:/overflow:\n%s", tightCap, tightRendered)
+	}
+	for _, wantDir := range []string{"  crates/", "  internal/", "  linked-rules/", "  real-rules/", "  src/"} {
+		if !strings.Contains(tightRendered, wantDir) {
+			t.Errorf("tight tree (cap=%d B) should keep all regular code dirs with reclaimed budget, missing %q:\n%s", tightCap, wantDir, tightRendered)
 		}
 	}
 

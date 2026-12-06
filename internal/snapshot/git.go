@@ -92,7 +92,7 @@ func probeGit(ctx context.Context, dir string, meta *gitMeta, hasCodeGraphDB boo
 	res.headSHA = meta.headSHA
 
 	needStatus := opts.Agent != AgentClaude || opts.IncludeGitDetails
-	needCommits := !opts.Compact && (opts.Agent != AgentClaude || opts.IncludeGitDetails)
+	needCommits := !opts.Compact && ((opts.Agent != AgentClaude && opts.Agent != AgentAgy) || opts.IncludeGitDetails)
 	needLog := needCommits || (hasCodeGraphDB && !meta.isUnborn)
 	wantBaseDiff := meta.isFeatureBranch()
 	wantShortStat := wantBaseDiff && !opts.Compact

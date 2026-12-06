@@ -315,6 +315,119 @@ func TestClaudeDeltaOmissions(t *testing.T) {
 	}
 }
 
+func TestAgyDeltaOmissionsDocsTreeAndCodeGraph(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFile(t, filepath.Join(dir, "README.md"), "# Repo\n")
+	writeTestFile(t, filepath.Join(dir, "AGENTS.md"), "# Agents\n")
+	writeTestFile(t, filepath.Join(dir, "GEMINI.md"), "# Gemini\n")
+	writeTestFile(t, filepath.Join(dir, "CLAUDE.md"), "# Claude\n")
+	writeTestFile(t, filepath.Join(dir, "ARCHITECTURE.md"), "# Arch\n")
+	writeTestFile(t, filepath.Join(dir, "Makefile"), "test:\n\tgo test\n")
+	writeTestFile(t, filepath.Join(dir, "docs", "guide.md"), "# Guide\n")
+	writeTestFile(t, filepath.Join(dir, "src", "main.go"), "package main\n")
+	writeTestFile(t, filepath.Join(dir, ".github", "workflows", "ci.yml"), "name: ci\n")
+	writeTestFile(t, filepath.Join(dir, ".agents", "skills", "s1", "SKILL.md"), "# Skill\n")
+	writeTestFile(t, filepath.Join(dir, ".claude", "settings.json"), "{}\n")
+	writeTestFile(t, filepath.Join(dir, ".codex", "config.toml"), "")
+
+	runGitTest(t, dir, "init", "-b", "main")
+	runGitTest(t, dir, "add", ".")
+	runGitTest(t, dir, "commit", "-m", "initial commit")
+	runGitTest(t, dir, "checkout", "-b", "feat/agy-delta")
+	writeTestFile(t, filepath.Join(dir, "src", "extra.go"), "package main\n")
+	runGitTest(t, dir, "add", "src/extra.go")
+	runGitTest(t, dir, "commit", "-m", "feat: agy delta commit")
+	writeTestFile(t, filepath.Join(dir, "wip.txt"), "dirty\n")
+
+	agyOpts := DefaultOptions()
+	agyOpts.Agent = AgentAgy
+	agyOpts.GitTimeout = 2 * time.Second
+
+	agyOut1 := Build(context.Background(), dir, agyOpts)
+	agyOut2 := Build(context.Background(), dir, agyOpts)
+	if agyOut1 != agyOut2 {
+		t.Fatalf("agy snapshot is not deterministic:\n--- 1 ---\n%s\n--- 2 ---\n%s", agyOut1, agyOut2)
+	}
+	if len(agyOut1) > 1500 {
+		t.Fatalf("agy snapshot exceeded 1500 B: %d\n%s", len(agyOut1), agyOut1)
+	}
+
+	// AgentAgy keeps git status/dirty, vs base diffstat, CLAUDE.md, README.md, docs/, ARCHITECTURE.md,
+	// while omitting commits:, AGENTS.md, GEMINI.md, and dotdirs:.
+	for _, want := range []string{
+		"git: feat/agy-delta @",
+		"(1 dirty)",
+		"  vs main: +1/-0 commits, 1 file (+1/-0)",
+		"  dirty: ?? wip.txt",
+		"codegraph: none",
+		"docs: README.md, CLAUDE.md, docs/ (1), .agents/skills/ (1)",
+		"ARCHITECTURE.md",
+		"  src/ [extra.go, main.go]",
+	} {
+		if !strings.Contains(agyOut1, want) {
+			t.Errorf("agy snapshot missing %q:\n%s", want, agyOut1)
+		}
+	}
+	for _, forbid := range []string{
+		"commits:", "feat: agy delta commit", "AGENTS.md", "GEMINI.md",
+		"dotdirs:", ".claude/", ".codex/",
+	} {
+		if strings.Contains(agyOut1, forbid) {
+			t.Errorf("agy snapshot should omit %q:\n%s", forbid, agyOut1)
+		}
+	}
+
+	// formatHeaderGit must also suppress commits: on AgentAgy even if commits are passed directly.
+	directHeader := formatHeaderGit(dir, gitProbeResult{
+		meta:     &gitMeta{headBranch: "main"},
+		statusOK: true,
+		headSHA:  "abc1234",
+		dirty:    []string{"M main.go"},
+		commits:  []commitEntry{{sha: "abc1234", subject: "should not appear on agy"}},
+	}, agyOpts, 519)
+	if !strings.Contains(directHeader, "  dirty: M main.go") || strings.Contains(directHeader, "commits:") || strings.Contains(directHeader, "should not appear on agy") {
+		t.Fatalf("formatHeaderGit(AgentAgy) must keep dirty and omit commits:\n%s", directHeader)
+	}
+
+	// With .codegraph/ present, AgentAgy still accurately detects ready vs stale while omitting commits:.
+	dbPath := filepath.Join(dir, ".codegraph", "codegraph.db")
+	writeTestFile(t, dbPath, "sqlite-bytes")
+	future := time.Now().Add(5 * time.Second)
+	if err := os.Chtimes(dbPath, future, future); err != nil {
+		t.Fatal(err)
+	}
+	agyReady := Build(context.Background(), dir, agyOpts)
+	if !strings.Contains(agyReady, "codegraph: ready\n") {
+		t.Errorf("agy snapshot with fresh .codegraph should report ready:\n%s", agyReady)
+	}
+	if strings.Contains(agyReady, "commits:") || strings.Contains(agyReady, "feat: agy delta commit") {
+		t.Errorf("agy snapshot with .codegraph must still omit commits:\n%s", agyReady)
+	}
+
+	past := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(dbPath, past, past); err != nil {
+		t.Fatal(err)
+	}
+	agyStale := Build(context.Background(), dir, agyOpts)
+	if !strings.Contains(agyStale, "codegraph: stale (run 'codegraph sync' or use rg)\n") {
+		t.Errorf("agy snapshot with stale .codegraph should report stale:\n%s", agyStale)
+	}
+	if strings.Contains(agyStale, "commits:") {
+		t.Errorf("agy snapshot with stale .codegraph must still omit commits:\n%s", agyStale)
+	}
+
+	// Other non-Claude agents keep commits: intact.
+	for _, ag := range []AgentFormat{AgentPlain, AgentCodex, AgentCursor, AgentGemini, AgentOpenCode, AgentQwen} {
+		opts := DefaultOptions()
+		opts.Agent = ag
+		opts.GitTimeout = 2 * time.Second
+		out := Build(context.Background(), dir, opts)
+		if !strings.Contains(out, "commits:") || !strings.Contains(out, "feat: agy delta commit") {
+			t.Errorf("%s snapshot must retain commits:\n%s", ag, out)
+		}
+	}
+}
+
 func TestIsUnsafeWorkspaceDir(t *testing.T) {
 	home, err := os.UserHomeDir()
 	if err == nil && !IsUnsafeWorkspaceDir(home) {

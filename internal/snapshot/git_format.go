@@ -138,9 +138,11 @@ func formatHeaderGit(primaryDir string, g gitProbeResult, opts Options, capBytes
 		return strings.Join(lines, "\n")
 	}
 
+	showCommits := len(g.commits) > 0 && (opts.Agent != AgentAgy || opts.IncludeGitDetails)
+
 	// Reserve room for commits if present so a huge dirty list does not starve commits.
 	commitReserve := 0
-	if len(g.commits) > 0 {
+	if showCommits {
 		commitReserve = min(125, max(0, (capBytes-used)/2))
 	}
 
@@ -156,8 +158,8 @@ func formatHeaderGit(primaryDir string, g gitProbeResult, opts Options, capBytes
 		}
 	}
 
-	// 5. commits: up to 2 recent commits.
-	if len(g.commits) > 0 {
+	// 5. commits: up to 2 recent commits (omitted on Antigravity unless IncludeGitDetails).
+	if showCommits {
 		commitBudget := capBytes - used - 1
 		commitLines := formatCommitsLines(g.commits, commitBudget)
 		for _, cl := range commitLines {

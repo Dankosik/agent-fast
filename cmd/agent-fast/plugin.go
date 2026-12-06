@@ -82,7 +82,7 @@ func writePluginBundle(targetDir, binPath string, tools []string) error {
 		"license":    "MIT",
 	}
 
-	mcpArgs := []string{"mcp"}
+	mcpArgs := []string{"mcp", "--schema-compat", "minimal"}
 	if len(tools) > 0 && len(tools) < len(mcp.AllTools) {
 		mcpArgs = append(mcpArgs, "--tools", strings.Join(tools, ","))
 	}
@@ -142,32 +142,32 @@ func renderPluginRules(tools []string) string {
 
 	var b strings.Builder
 	b.WriteString("# agent-fast Tool Routing (Antigravity + agent-ready)\n\n")
-	b.WriteString("Use `agent-fast_fast` MCP tools to eliminate serial edit/search latency and >10 KB shell disk spills (all responses stay <=8.8 KB inline), while keeping `codegraph`, `rtk`, `ast-grep`, and built-in `read_file` for what they do best:\n\n")
+	b.WriteString("Use `agent-fast_fast` MCP tools to cut serial edit/search latency and >10 KB shell spills (<=8.8 KB inline), while keeping `codegraph`, `rtk`, `ast-grep`, and `read_file` for their strengths:\n\n")
 	b.WriteString("| Task | Preferred Tool |\n| :--- | :--- |\n")
 	b.WriteString("| Structural code questions when snapshot shows `codegraph: ready` | `codegraph_explore` or `codegraph explore` (from `agent-ready`) |\n")
 	b.WriteString("| Read files or known line ranges | Built-in `read_file` (O(1) parallel, ~7 ms, 46 KB inline) |\n")
 	if has["batch_search"] {
-		b.WriteString("| >=2 searches (`rg`/glob/fuzzy/read-only `git`), OR any `rg` / `git diff` / `git show` risking >10 KB spill | `batch_search` (up to 20 concurrent queries, <=8.8 KB inline, stat-first `git diff`/`show` compaction) |\n")
+		b.WriteString("| >=2 searches (`rg`/glob/read-only `git`), OR `rg` / `git diff` / `git show` risking >10 KB spill | `batch_search` (<=20 concurrent queries, <=8.8 KB inline, stat-first `git diff`/`show` compaction) |\n")
 	}
 	if has["apply_edits"] {
-		b.WriteString("| >=2 `edit_file` calls, >=2 `write_file` calls, multi-hunk edits, OR `edit + verify` | `apply_edits` (avoids 2.0-2.7s/call serial tax + verify turn; `bestEffort: true` for >=3 files) |\n")
+		b.WriteString("| >=2 `edit_file` / >=2 `write_file`, multi-hunk edits, OR `edit + verify` | `apply_edits` (avoids 2.0-2.7s/call serial tax + verify turn; `bestEffort: true` for >=3 files avoids atomic aborts) |\n")
 	}
 	b.WriteString("| Single shell commands, AST rewrites, JSON/YAML, security checks | Built-in `run_command` via `rtk` (`ast-grep`, `jq`, `yq`, `gopls`, etc.) |\n\n")
 	b.WriteString("## Guidelines\n\n")
 
 	step := 1
-	fmt.Fprintf(&b, "%d. **Read the `SessionStart` snapshot first**: Check the injected `[Workspace Snapshot (at session start)]` (branch `@sha`, VCS op/conflicts/stashes/jj, base diffstat, worktrees, `codegraph` state, toolchains/gates, `docs:`/handoff pointers, `tree:`, multi-root `also:`) before running `ls`, `git status`, `wt list`, or `codegraph status`.\n", step)
+	fmt.Fprintf(&b, "%d. **Read the `SessionStart` snapshot first**: Check `[Workspace Snapshot (at session start)]` (`git:` `@sha`/VCS/diffstat, `wt:`, `codegraph`, toolchains/gates, `docs:`, `tree:`, `also:`) before running `ls`, `git status`, `wt list`, or `codegraph status` (`git:`/`wt:` reflect the snapshotted workspace repo; check sibling repos separately in multi-repo hubs).\n", step)
 	step++
-	fmt.Fprintf(&b, "%d. **Pass explicit `cwd` and `toolSummary`**: Always pass absolute `cwd` (especially on Desktop 2.0) and include the host-required `toolSummary` on eager `mcp_agent-fast_fast_*` calls.\n", step)
+	fmt.Fprintf(&b, "%d. **Pass explicit `cwd` and `toolSummary`**: Always pass absolute `cwd` (especially Desktop 2.0) and host-required `toolSummary` on eager `mcp_agent-fast_fast_*` calls.\n", step)
 	step++
 	if has["batch_search"] {
-		fmt.Fprintf(&b, "%d. **Use `batch_search` for >=2 searches or spill-prone `rg`/`git diff`/`git show`**: Pack multiple patterns/repos via per-query `path` into ONE call (<=8.8 KB inline, stat-first diff compaction); start broad scans with `outputMode: \"files_with_matches\"` or `\"count\"`; read-only `git` includes `worktree list`, `stash list`/`show`, `ls-tree`, and `merge-base`.\n", step)
+		fmt.Fprintf(&b, "%d. **Use `batch_search` for >=2 searches or spill-prone `rg`/`git diff`/`git show`**: Pack multiple patterns/repos via per-query `path` into ONE call (<=8.8 KB inline, stat-first diff compaction); start broad scans with `outputMode: \"files_with_matches\"` or `\"count\"`; read-only `git` includes `rev-list`, `grep`, `worktree list`, `stash list`/`show`, `ls-tree`, and `merge-base`.\n", step)
 		step++
 	}
 	if has["apply_edits"] {
-		fmt.Fprintf(&b, "%d. **Use `apply_edits` for >=2 `edit_file`/`write_file` calls or `edit + verify`**: Combine multi-file/multi-hunk edits + a fast inline `verify` (<45s, e.g. targeted `go test` / `tsc --noEmit` / `cargo check`) into ONE call (`create` XOR `hunks`; `bestEffort: true` for >=3 files; `verify` inherits enriched user `PATH`).\n", step)
+		fmt.Fprintf(&b, "%d. **Use `apply_edits` for >=2 `edit_file`/`write_file` calls or `edit + verify`**: Combine multi-file/multi-hunk edits + fast targeted inline `verify` (<=30s: `go test`, `tsc --noEmit`, `cargo check -p <crate>`) in ONE call (`create` XOR `hunks`; **set `bestEffort: true` for >=3 files** to avoid costly atomic aborts; `verify` inherits user `PATH`).\n", step)
 		step++
 	}
-	fmt.Fprintf(&b, "%d. **Delegate cleanly to subagents**: Pass resolved repo root, git branch, base SHA, worktree path, target files, and already-gathered findings in subagent/swarm briefs so workers do not repeat cold-start orientation or duplicate reads.\n", step)
+	fmt.Fprintf(&b, "%d. **Delegate cleanly to subagents**: Pass resolved repo root, branch, base SHA, worktree path, target files, and gathered findings in subagent/swarm briefs to avoid cold-start re-reads.\n", step)
 	return b.String()
 }

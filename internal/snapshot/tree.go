@@ -176,7 +176,6 @@ type treeDirEntry struct {
 
 type treeInfo struct {
 	dirs        []treeDirEntry
-	dotDirs     []string // collapsed dotdirs summary when >2 dotdirs alongside regular dirs
 	omittedDirs int
 	files       []string
 	timedOut    bool
@@ -244,17 +243,12 @@ func probeTree(ctx context.Context, dir string, compact bool) treeInfo {
 	const maxTopDirs = 24
 	const maxChildren = 8
 
-	// When a repo has >2 dotdirs alongside real code dirs, collapse dotdirs into a
-	// compact trailing summary so code directories never get pushed into "+N more dirs".
+	// When a repo has >2 dotdirs alongside real code dirs, omit dotdirs from tree:
+	// (CI/skills/plans are already surfaced in tools:/docs:) so regular code dirs
+	// stay front and center without spending budget on foreign/tooling dotdirs.
 	var dirsToProbe []string
 	if len(dotDirs) > 2 && len(regularDirs) > 0 {
 		dirsToProbe = regularDirs
-		info.dotDirs = make([]string, 0, len(dotDirs))
-		for _, d := range dotDirs {
-			if safe := sanitizeRepoText(d, 64); safe != "" {
-				info.dotDirs = append(info.dotDirs, safe+"/")
-			}
-		}
 	} else {
 		dirsToProbe = make([]string, 0, len(regularDirs)+len(dotDirs))
 		dirsToProbe = append(dirsToProbe, regularDirs...)
@@ -325,7 +319,7 @@ func probeTree(ctx context.Context, dir string, compact bool) treeInfo {
 }
 
 func formatTree(info treeInfo, capBytes int, compact bool) string {
-	if len(info.dirs) == 0 && len(info.files) == 0 && len(info.dotDirs) == 0 && !info.timedOut {
+	if len(info.dirs) == 0 && len(info.files) == 0 && !info.timedOut {
 		return ""
 	}
 	if capBytes < len("tree:\n  a") {
@@ -372,18 +366,13 @@ func formatTree(info treeInfo, capBytes int, compact bool) string {
 		return strings.Join(lines, "\n")
 	}
 
-	// Full mode: 2-level directories + 1 compact root files line + optional dotdirs summary.
+	// Full mode: 2-level directories + 1 compact root files line.
 	const maxRootFiles = 20
 	avail := capBytes - used
 
-	dotReserve := 0
-	if len(info.dotDirs) > 0 && avail >= 96 {
-		dotReserve = min(56, avail/8)
-	}
-
 	filesReserve := 0
 	if len(info.files) > 0 {
-		idealFiles := formatCompactCSVLine("  ", info.files, maxRootFiles, avail-dotReserve)
+		idealFiles := formatCompactCSVLine("  ", info.files, maxRootFiles, avail)
 		if idealFiles != "" {
 			filesReserve = min(len(idealFiles)+1, max(96, avail/4))
 			if filesReserve > avail/2 && len(info.dirs) > 0 {
@@ -392,7 +381,7 @@ func formatTree(info treeInfo, capBytes int, compact bool) string {
 		}
 	}
 
-	dirLimit := capBytes - filesReserve - dotReserve
+	dirLimit := capBytes - filesReserve
 	shownDirs := 0
 	for i, d := range info.dirs {
 		remAfter := (len(info.dirs) - (i + 1)) + info.omittedDirs
@@ -446,22 +435,9 @@ func formatTree(info treeInfo, capBytes int, compact bool) string {
 	}
 
 	if len(info.files) > 0 {
-		filesLimit := capBytes - used - 1 - dotReserve
-		if filesLimit < 16 {
-			filesLimit = capBytes - used - 1
-		}
-		if filesLimit >= 8 {
+		if filesLimit := capBytes - used - 1; filesLimit >= 8 {
 			if fl := formatCompactCSVLine("  ", info.files, maxRootFiles, filesLimit); fl != "" {
 				lines = append(lines, fl)
-				used += 1 + len(fl)
-			}
-		}
-	}
-
-	if len(info.dotDirs) > 0 {
-		if dotAvail := capBytes - used - 1; dotAvail >= 16 {
-			if dl := formatDotDirsSummary(info.dotDirs, dotAvail); dl != "" {
-				lines = append(lines, dl)
 			}
 		}
 	}
@@ -470,42 +446,6 @@ func formatTree(info treeInfo, capBytes int, compact bool) string {
 		return ""
 	}
 	return strings.Join(lines, "\n")
-}
-
-func formatDotDirsSummary(dotDirs []string, maxBytes int) string {
-	const prefix = "  dotdirs: "
-	if len(dotDirs) == 0 || maxBytes <= len(prefix)+4 {
-		return ""
-	}
-	limit := min(4, len(dotDirs))
-	var b strings.Builder
-	b.WriteString(prefix)
-	shown := 0
-	for i := 0; i < limit; i++ {
-		it := dotDirs[i]
-		sep := ""
-		if shown > 0 {
-			sep = ", "
-		}
-		rem := len(dotDirs) - (i + 1)
-		suffix := ""
-		if rem > 0 {
-			suffix = fmt.Sprintf(", +%d", rem)
-		}
-		if b.Len()+len(sep)+len(it)+len(suffix) > maxBytes {
-			break
-		}
-		b.WriteString(sep)
-		b.WriteString(it)
-		shown++
-	}
-	if shown == 0 {
-		return ""
-	}
-	if extra := len(dotDirs) - shown; extra > 0 {
-		b.WriteString(fmt.Sprintf(", +%d", extra))
-	}
-	return b.String()
 }
 
 func formatDirEntryLine(d treeDirEntry, maxBytes int) string {
@@ -799,18 +739,6 @@ func dedupeTreeWithMeta(info treeInfo, metaDocs string) treeInfo {
 		} else {
 			out.dirs = docDirs
 		}
-	}
-
-	if len(info.dotDirs) > 0 && len(omitDocDirs) > 0 {
-		filteredDots := make([]string, 0, len(info.dotDirs))
-		for _, dd := range info.dotDirs {
-			raw := strings.TrimSuffix(dd, "/")
-			if _, drop := omitDocDirs[raw]; drop {
-				continue
-			}
-			filteredDots = append(filteredDots, dd)
-		}
-		out.dotDirs = filteredDots
 	}
 
 	return out

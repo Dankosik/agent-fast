@@ -955,7 +955,7 @@ func probeDocsMeta(searchDirs []string, agent AgentFormat) string {
 		items = append(items, "README.md")
 	}
 	// Hide AGENTS.md on hosts that load it natively (or as fallback when GEMINI.md is absent).
-	hideAgentsMD := agent == AgentClaude || agent == AgentCodex || agent == AgentOpenCode ||
+	hideAgentsMD := agent == AgentAgy || agent == AgentClaude || agent == AgentCodex || agent == AgentOpenCode ||
 		agent == AgentCursor || agent == AgentQwen || (agent == AgentGemini && !hasGeminiMD)
 	if hasAgentsMD && !hideAgentsMD {
 		items = append(items, "AGENTS.md")
@@ -965,7 +965,8 @@ func probeDocsMeta(searchDirs []string, agent AgentFormat) string {
 	if hasClaudeMD && !hideClaudeMD {
 		items = append(items, "CLAUDE.md")
 	}
-	if hasGeminiMD && agent != AgentGemini {
+	// Hide GEMINI.md on hosts that load it natively (Gemini CLI and Antigravity).
+	if hasGeminiMD && agent != AgentGemini && agent != AgentAgy {
 		items = append(items, "GEMINI.md")
 	}
 	for _, handoffFile := range []string{"HANDOFF.md", "claude-progress.txt", "PROGRESS.md"} {

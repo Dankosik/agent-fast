@@ -158,7 +158,7 @@ func BuildMulti(ctx context.Context, workspaceDirs []string, opts Options) strin
 	}
 
 	// Pre-check CodeGraph DB presence (0 spawns) so probeGit skips `git log`
-	// whenever commits are omitted (--agent claude / --compact) and no DB exists.
+	// whenever commits are omitted (--agent claude / --agent agy / --compact) and no DB exists.
 	cgFound, cgMtime, cgMtimeNano, cgMainIndexed := probeCodeGraphDB(primaryDir, gMeta)
 
 	compactTree := opts.Compact || opts.PostCompact

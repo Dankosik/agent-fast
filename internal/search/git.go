@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -37,6 +39,8 @@ var readOnlyGitSubcommands = map[string]struct{}{
 	"show":       {},
 	"branch":     {},
 	"rev-parse":  {},
+	"rev-list":   {},
+	"grep":       {},
 	"ls-files":   {},
 	"ls-tree":    {},
 	"merge-base": {},
@@ -97,6 +101,12 @@ func runReadOnlyGit(ctx context.Context, pattern, dir string) (string, error) {
 	case "diff", "show", "log":
 		fullArgs = append(fullArgs, "--no-ext-diff")
 		fullArgs = append(fullArgs, subArgs...)
+	case "rev-list":
+		fullArgs = append(fullArgs, "--no-ext-diff", "--no-textconv")
+		fullArgs = append(fullArgs, subArgs...)
+	case "grep":
+		fullArgs = append(fullArgs, "--no-textconv")
+		fullArgs = append(fullArgs, subArgs...)
 	case "stash":
 		if len(subArgs) > 0 {
 			fullArgs = append(fullArgs, subArgs[0], "--no-ext-diff")
@@ -106,13 +116,23 @@ func runReadOnlyGit(ctx context.Context, pattern, dir string) (string, error) {
 		fullArgs = append(fullArgs, subArgs...)
 	}
 
+	runDir := dir
+	if st, err := os.Stat(dir); err == nil && !st.IsDir() {
+		runDir = filepath.Dir(dir)
+	}
+
 	cmd := exec.CommandContext(ctx, findGit(), fullArgs...)
-	cmd.Dir = dir
+	cmd.Dir = runDir
 	cmd.Env = append(budget.EnrichedEnviron(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		var exitErr *exec.ExitError
+		if sub == "grep" && errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && strings.TrimSpace(stderr.String()) == "" {
+			// Exit code 1 with empty stderr means zero matches in git grep.
+			return "", nil
+		}
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
 			msg = err.Error()
@@ -135,22 +155,16 @@ func validateReadOnlyGitArgs(sub string, args []string) error {
 
 	switch sub {
 	case "branch":
-		for _, a := range args {
-			if !strings.HasPrefix(a, "-") {
-				return errors.New("git branch with positional arguments is disallowed (use --list / -a / --show-current)")
-			}
-			flag := a
-			if eq := strings.IndexByte(a, '='); eq > 0 {
-				flag = a[:eq]
-			}
-			switch flag {
-			case "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--list", "-l",
-				"--show-current", "--no-abbrev", "--abbrev", "--no-color", "--color",
-				"--ignore-case", "-i", "--merged", "--no-merged", "--contains", "--no-contains",
-				"--points-at", "--sort", "--format", "--column", "--no-column", "-q", "--quiet":
-			default:
-				return fmt.Errorf("git branch flag %q is not allowed in read-only mode", a)
-			}
+		if err := validateBranchArgs(args); err != nil {
+			return err
+		}
+	case "grep":
+		if err := validateGrepArgs(args); err != nil {
+			return err
+		}
+	case "rev-list":
+		if err := validateRevListArgs(args); err != nil {
+			return err
 		}
 	case "tag":
 		hasList := len(args) == 0
@@ -210,6 +224,184 @@ func validateReadOnlyGitArgs(sub string, args []string) error {
 			}
 		default:
 			return fmt.Errorf("git stash action %q is not allowed in read-only mode (only 'list' and 'show' are allowed)", args[0])
+		}
+	}
+	return nil
+}
+
+func validateBranchArgs(args []string) error {
+	hasList := false
+	hasPositional := false
+	afterDoubleDash := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if afterDoubleDash {
+			hasPositional = true
+			continue
+		}
+		if a == "--" {
+			afterDoubleDash = true
+			continue
+		}
+		if a == "-l" || a == "--list" {
+			hasList = true
+			continue
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			hasPositional = true
+			continue
+		}
+		// Allow bundled short read-only list flags such as -al, -av, -vv.
+		if !strings.HasPrefix(a, "--") && len(a) > 2 {
+			validBundle := true
+			bundleHasList := false
+			for j := 1; j < len(a); j++ {
+				switch a[j] {
+				case 'a', 'r', 'v', 'i', 'q':
+				case 'l':
+					bundleHasList = true
+				default:
+					validBundle = false
+				}
+			}
+			if validBundle {
+				if bundleHasList {
+					hasList = true
+				}
+				continue
+			}
+			return fmt.Errorf("git branch flag %q is not allowed in read-only mode", a)
+		}
+		flag, hasEq := a, false
+		if eq := strings.IndexByte(a, '='); eq > 0 {
+			flag = a[:eq]
+			hasEq = true
+		}
+		switch flag {
+		case "--sort", "--format", "--points-at":
+			if !hasEq {
+				if i+1 >= len(args) {
+					return fmt.Errorf("git branch flag %q requires a value", a)
+				}
+				i++
+			}
+		case "-a", "--all", "-r", "--remotes", "-v", "--verbose",
+			"--show-current", "--no-abbrev", "--abbrev", "--no-color", "--color",
+			"--ignore-case", "-i", "--merged", "--no-merged", "--contains", "--no-contains",
+			"--column", "--no-column", "-q", "--quiet":
+		default:
+			return fmt.Errorf("git branch flag %q is not allowed in read-only mode", a)
+		}
+	}
+	if hasPositional && !hasList {
+		return errors.New("git branch with positional arguments is disallowed (use --list / -l with patterns, or -a / --show-current)")
+	}
+	return nil
+}
+
+func validateGrepArgs(args []string) error {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			// Remaining tokens are pattern/pathspecs, not git grep flags.
+			return nil
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			continue
+		}
+		if strings.HasPrefix(a, "--") {
+			flag := a
+			if eq := strings.IndexByte(a, '='); eq > 0 {
+				flag = a[:eq]
+			}
+			switch flag {
+			case "--cached", "--no-cached", "--index",
+				"--untracked", "--no-untracked",
+				"--exclude-standard", "--no-exclude-standard",
+				"--recurse-submodules", "--no-recurse-submodules",
+				"--invert-match", "--no-invert-match",
+				"--ignore-case", "--no-ignore-case",
+				"--word-regexp", "--no-word-regexp",
+				"--text", "--no-text", "--no-textconv",
+				"--recursive", "--no-recursive", "--max-depth",
+				"--extended-regexp", "--no-extended-regexp",
+				"--basic-regexp", "--no-basic-regexp",
+				"--fixed-strings", "--no-fixed-strings",
+				"--perl-regexp", "--no-perl-regexp",
+				"--line-number", "--no-line-number",
+				"--column", "--no-column",
+				"--full-name", "--no-full-name",
+				"--files-with-matches", "--no-files-with-matches",
+				"--name-only", "--no-name-only",
+				"--files-without-match", "--no-files-without-match",
+				"--null", "--no-null",
+				"--only-matching", "--no-only-matching",
+				"--count", "--no-count",
+				"--color", "--no-color",
+				"--break", "--no-break",
+				"--heading", "--no-heading",
+				"--context", "--no-context",
+				"--before-context", "--after-context",
+				"--threads", "--no-threads",
+				"--show-function", "--no-show-function",
+				"--function-context", "--no-function-context",
+				"--and", "--or", "--not",
+				"--quiet", "--no-quiet",
+				"--all-match", "--no-all-match",
+				"--max-count", "--no-max-count",
+				"--no-open-files-in-pager", "--no-ext-grep":
+			default:
+				return fmt.Errorf("git grep flag %q is not allowed in read-only mode", flag)
+			}
+			continue
+		}
+		// Allow -NUM context shorthand (e.g. -3).
+		if isAllASCIIDigits(a[1:]) {
+			continue
+		}
+		// Inspect short flags and bundled short flags (blocks -f, -O, -c, -f/etc/passwd, -iO/bin/sh, etc.).
+		for j := 1; j < len(a); j++ {
+			switch a[j] {
+			case 'v', 'i', 'w', 'a', 'I', 'r', 'E', 'G', 'F', 'P',
+				'n', 'h', 'H', 'l', 'L', 'z', 'o', 'p', 'W', 'q':
+			case 'e':
+				// -e consumes the remainder of this token as pattern, or the next token if at end.
+				if j+1 == len(a) && i+1 < len(args) {
+					i++
+				}
+				j = len(a)
+			case 'A', 'B', 'C', 'm':
+				// Numeric-value flags: allow separate arg or attached ASCII digits (e.g. -C3, -m5).
+				if j+1 < len(a) {
+					if !isAllASCIIDigits(a[j+1:]) {
+						return fmt.Errorf("git grep flag %q is not allowed in read-only mode", a)
+					}
+					j = len(a)
+				}
+			default:
+				return fmt.Errorf("git grep flag %q is not allowed in read-only mode", a)
+			}
+		}
+	}
+	return nil
+}
+
+func validateRevListArgs(args []string) error {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			return nil
+		}
+		if strings.HasPrefix(a, "--filter=") {
+			val := strings.TrimPrefix(a, "--filter=")
+			if strings.HasPrefix(val, "sparse:path=") || val == "sparse:path" {
+				return fmt.Errorf("git rev-list filter %q is forbidden in read-only mode", a)
+			}
+		} else if a == "--filter" && i+1 < len(args) {
+			val := args[i+1]
+			if strings.HasPrefix(val, "sparse:path=") || val == "sparse:path" {
+				return fmt.Errorf("git rev-list filter %q is forbidden in read-only mode", val)
+			}
 		}
 	}
 	return nil

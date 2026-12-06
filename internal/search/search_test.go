@@ -74,12 +74,67 @@ func TestReadOnlyGitSecurity(t *testing.T) {
 	badQueries := []string{
 		"commit -m evil",
 		"checkout main",
+		// branch: mutations and non-list positional args blocked
 		"branch -D main",
+		"branch -d main",
 		"branch new-branch",
+		"branch -a new-branch",
+		"branch -- new-branch",
+		"branch -m old new",
+		"branch -M old new",
+		"branch -c old new",
+		"branch -C old new",
+		"branch -f foo",
+		"branch --delete foo",
+		"branch --move old new",
+		"branch --copy old new",
+		"branch --force foo",
+		"branch --set-upstream-to=origin/main",
+		"branch --unset-upstream",
+		"branch --edit-description",
+		"branch --list -D foo",
+		"branch --list --delete foo",
+		"branch -l -f foo",
+		"branch -aD foo",
+		"branch -lf foo",
+		"branch --list=foo",
 		"tag v1.0.0",
 		"remote add origin https://evil",
 		"log -c core.pager=sh",
 		"diff --ext-diff",
+		// grep: outside-repo, pager exec, file read, external helpers, and -c blocked
+		"grep --no-index foo",
+		"grep --no-ind foo",
+		"grep -f /etc/passwd",
+		"grep -f/etc/passwd",
+		"grep -if /etc/passwd",
+		"grep --file /etc/passwd",
+		"grep --file=/etc/passwd",
+		"grep -O foo",
+		"grep -O/bin/sh foo",
+		"grep -iO foo",
+		"grep --open-files-in-pager foo",
+		"grep --open-files-in-pager=sh foo",
+		"grep --open-files=sh foo",
+		"grep --ext-diff foo",
+		"grep --ext-grep foo",
+		"grep --textconv foo",
+		"grep --textc foo",
+		"grep -c foo",
+		"grep -ic foo",
+		"grep --config core.pager=sh foo",
+		"grep --git-dir=/tmp foo",
+		// rev-list: global forbidden flags and sparse:path filter blocked
+		"rev-list -c core.pager=sh HEAD",
+		"rev-list --config core.pager=sh HEAD",
+		"rev-list --exec-path=/tmp HEAD",
+		"rev-list --git-dir=/tmp HEAD",
+		"rev-list --work-tree=/tmp HEAD",
+		"rev-list --output=/tmp/evil HEAD",
+		"rev-list --ext-diff HEAD",
+		"rev-list --textconv HEAD",
+		"rev-list --filter=sparse:path=/etc/passwd HEAD",
+		"rev-list --filter sparse:path=/etc/passwd HEAD",
 		// worktree: only 'list' with strict flags
 		"worktree",
 		"worktree add ../wt",
@@ -144,8 +199,14 @@ func TestReadOnlyGitExpandedAllowlist(t *testing.T) {
 		t.Fatal(err)
 	}
 	runGit("init", "-b", "main")
+	// Configure an external diff command to verify rev-list/diff/show neutralize it.
+	runGit("config", "diff.external", "/bin/false")
 	runGit("add", ".")
 	runGit("commit", "-m", "initial commit")
+
+	// Create branches for branch --list glob tests and rev-list comparisons.
+	runGit("branch", "feat/perf-opt")
+	runGit("branch", "fix/login")
 
 	// Create a stash entry so stash list / stash show return real content.
 	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n\nfunc main() { println(\"hi\") }\n"), 0o644); err != nil {
@@ -157,6 +218,21 @@ func TestReadOnlyGitExpandedAllowlist(t *testing.T) {
 		query string
 		want  string
 	}{
+		{"branch -a --list '*perf*'", "feat/perf-opt"},
+		{"branch -l '*perf*'", "feat/perf-opt"},
+		{"branch -al '*perf*'", "feat/perf-opt"},
+		{"branch --list -- '*perf*'", "feat/perf-opt"},
+		{"branch --format '%(refname:short)' --list '*perf*'", "feat/perf-opt"},
+		{"grep -n main", "main.go:1:package main"},
+		{"grep -i -e MAIN", "main.go:package main"},
+		{"grep -efunc", "func main()"},
+		{"grep --count main", "main.go:2"},
+		{"grep --files-with-matches main", "main.go"},
+		{"grep -n -C2 func", "package main"},
+		{"rev-list --count HEAD", "1"},
+		{"rev-list -n 1 HEAD", ""},
+		{"rev-list --left-right --count main...feat/perf-opt", "0\t0"},
+		{"rev-list --oneline -n 1 HEAD", "initial commit"},
 		{"worktree list", "main"},
 		{"worktree list --porcelain", "branch refs/heads/main"},
 		{"worktree list -v", "main"},
@@ -185,6 +261,27 @@ func TestReadOnlyGitExpandedAllowlist(t *testing.T) {
 		if tc.want == "" && strings.TrimSpace(out) == "" {
 			t.Errorf("git %q expected non-empty output", tc.query)
 		}
+	}
+
+	// Verify branch --list glob actually filtered out non-matching branches.
+	out, err := runReadOnlyGit(context.Background(), "branch -a --list '*perf*'", dir)
+	if err != nil {
+		t.Fatalf("branch --list failed: %v", err)
+	}
+	if strings.Contains(out, "fix/login") {
+		t.Errorf("branch -a --list '*perf*' unexpectedly included fix/login:\n%s", out)
+	}
+
+	// Verify git grep with zero matches returns cleanly (not exit status 1 error).
+	noMatchRes := Run(context.Background(), Input{
+		Cwd:     dir,
+		Queries: []Query{{Type: "git", Pattern: "grep DEFINITELY_ABSENT_XYZ_999"}},
+	}, "")
+	if noMatchRes.IsError {
+		t.Fatalf("git grep with zero matches should not error, got:\n%s", noMatchRes.Text)
+	}
+	if !strings.Contains(noMatchRes.Text, "(no matches)") {
+		t.Errorf("expected (no matches) for empty git grep, got:\n%s", noMatchRes.Text)
 	}
 }
 
@@ -393,5 +490,186 @@ func TestRefusesUnsafeHomeFallback(t *testing.T) {
 	}, home)
 	if !res.IsError || !strings.Contains(res.Text, "refusing to scan") {
 		t.Fatalf("expected safe refusal for $HOME fallback, got: %+v", res)
+	}
+}
+
+func TestGitQueryWithFilePathTarget(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "pkg", "auth"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pkg", "auth", "token.go"), []byte("package auth\n\nfunc VerifyToken() bool { return true }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# Repo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	runGit("add", ".")
+	runGit("commit", "-m", "add auth token")
+
+	// Passing a nested file path or root file path in q.Path must not crash with "not a directory".
+	res := Run(context.Background(), Input{
+		Cwd: dir,
+		Queries: []Query{
+			{Type: "git", Path: "pkg/auth/token.go", Pattern: "log -n 1 --oneline"},
+			{Type: "git", Path: "pkg/auth/token.go", Pattern: "grep -n VerifyToken"},
+			{Type: "git", Path: "README.md", Pattern: "rev-list --count HEAD"},
+		},
+	}, "")
+	if res.IsError {
+		t.Fatalf("unexpected error when passing file path to git query:\n%s", res.Text)
+	}
+	if strings.Contains(res.Text, "not a directory") {
+		t.Fatalf("git query crashed with 'not a directory':\n%s", res.Text)
+	}
+	for _, want := range []string{"add auth token", "VerifyToken", "\n1"} {
+		if !strings.Contains(res.Text, want) {
+			t.Errorf("expected %q in output:\n%s", want, res.Text)
+		}
+	}
+
+	// Non-existent path must still return a clean "path not found" error.
+	missingRes := Run(context.Background(), Input{
+		Cwd:     dir,
+		Queries: []Query{{Type: "git", Path: "pkg/auth/missing.go", Pattern: "log -n 1 --oneline"}},
+	}, "")
+	if !missingRes.IsError || !strings.Contains(missingRes.Text, "path not found") {
+		t.Fatalf("expected clean 'path not found' error for missing file path, got: %+v", missingRes)
+	}
+}
+
+func TestServerSideClamping(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. contextLines clamping (0..10): 30 numbered lines with needle at line 15.
+	var ctxBuf strings.Builder
+	for i := 1; i <= 30; i++ {
+		if i == 15 {
+			fmt.Fprintf(&ctxBuf, "line%02d NEEDLE_CTX\n", i)
+		} else {
+			fmt.Fprintf(&ctxBuf, "line%02d filler\n", i)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ctx.txt"), []byte(ctxBuf.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// contextLines=25 must clamp to 10 (never error).
+	highCtx := Run(context.Background(), Input{
+		Cwd:     dir,
+		Queries: []Query{{Type: "text", Path: "ctx.txt", Pattern: "NEEDLE_CTX", ContextLines: 25}},
+	}, "")
+	if highCtx.IsError {
+		t.Fatalf("contextLines=25 should clamp cleanly, got error:\n%s", highCtx.Text)
+	}
+	for _, want := range []string{"line05", "line15", "line25"} {
+		if !strings.Contains(highCtx.Text, want) {
+			t.Errorf("expected %q within clamped 10-line window:\n%s", want, highCtx.Text)
+		}
+	}
+	for _, reject := range []string{"line04", "line26"} {
+		if strings.Contains(highCtx.Text, reject) {
+			t.Errorf("unexpected %q outside clamped 10-line window:\n%s", reject, highCtx.Text)
+		}
+	}
+
+	// contextLines=-5 must clamp to 0 (never error).
+	negCtx := Run(context.Background(), Input{
+		Cwd:     dir,
+		Queries: []Query{{Type: "text", Path: "ctx.txt", Pattern: "NEEDLE_CTX", ContextLines: -5}},
+	}, "")
+	if negCtx.IsError {
+		t.Fatalf("contextLines=-5 should clamp cleanly, got error:\n%s", negCtx.Text)
+	}
+	if !strings.Contains(negCtx.Text, "line15") || strings.Contains(negCtx.Text, "line14") || strings.Contains(negCtx.Text, "line16") {
+		t.Errorf("expected only line15 with clamped contextLines=0, got:\n%s", negCtx.Text)
+	}
+
+	// 2. maxResults clamping (1..200; <=0 defaults to 40) & maxChars clamping (500..8800).
+	var bigBuf strings.Builder
+	for i := 1; i <= 220; i++ {
+		fmt.Fprintf(&bigBuf, "ROW_%03d MATCH_MANY %s\n", i, strings.Repeat("x", 40))
+	}
+	if err := os.WriteFile(filepath.Join(dir, "many.txt"), []byte(bigBuf.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// maxResults=999 clamps to 200; maxChars=50000 clamps to DefaultInlineMaxBytes (8800).
+	highMaxRes := Run(context.Background(), Input{
+		Cwd:      dir,
+		MaxChars: 50000,
+		Queries:  []Query{{Type: "text", Path: "many.txt", Pattern: "MATCH_MANY", MaxResults: 999}},
+	}, "")
+	if highMaxRes.IsError {
+		t.Fatalf("maxResults=999/maxChars=50000 should clamp cleanly, got error:\n%s", highMaxRes.Text)
+	}
+	if len(highMaxRes.Text) > budget.DefaultInlineMaxBytes {
+		t.Fatalf("maxChars=50000 was not clamped to %d: got %d bytes", budget.DefaultInlineMaxBytes, len(highMaxRes.Text))
+	}
+
+	// Short lines so 200 matches fit under 8800 bytes and show the [capped at maxResults=200] footer.
+	var shortBuf strings.Builder
+	for i := 1; i <= 220; i++ {
+		fmt.Fprintf(&shortBuf, "R%03d M\n", i)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "short.txt"), []byte(shortBuf.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cap200 := Run(context.Background(), Input{
+		Cwd:     dir,
+		Queries: []Query{{Type: "text", Path: "short.txt", Pattern: " M", MaxResults: 999}},
+	}, "")
+	if cap200.IsError || !strings.Contains(cap200.Text, "[capped at maxResults=200]") {
+		t.Fatalf("expected maxResults=999 to clamp to 200, got:\n%s", cap200.Text)
+	}
+	capDefault := Run(context.Background(), Input{
+		Cwd:     dir,
+		Queries: []Query{{Type: "text", Path: "short.txt", Pattern: " M", MaxResults: -10}},
+	}, "")
+	if capDefault.IsError || !strings.Contains(capDefault.Text, "[capped at maxResults=40]") {
+		t.Fatalf("expected maxResults=-10 to default to 40, got:\n%s", capDefault.Text)
+	}
+
+	// maxChars=100 clamps up to 500 bytes (not truncated at 100).
+	lowMaxChars := Run(context.Background(), Input{
+		Cwd:      dir,
+		MaxChars: 100,
+		Queries:  []Query{{Type: "text", Path: "many.txt", Pattern: "MATCH_MANY"}},
+	}, "")
+	if lowMaxChars.IsError {
+		t.Fatalf("maxChars=100 should clamp cleanly, got error:\n%s", lowMaxChars.Text)
+	}
+	if len(lowMaxChars.Text) > 500 || len(lowMaxChars.Text) <= 100 {
+		t.Fatalf("expected maxChars=100 to clamp to 500 bytes, got len=%d", len(lowMaxChars.Text))
+	}
+
+	// 3. len(queries) validation (1..20).
+	emptyQ := Run(context.Background(), Input{Cwd: dir, Queries: nil}, "")
+	if !emptyQ.IsError {
+		t.Fatalf("expected error for 0 queries, got: %+v", emptyQ)
+	}
+	tooMany := make([]Query, MaxQueries+1)
+	for i := range tooMany {
+		tooMany[i] = Query{Type: "text", Pattern: "NEEDLE_CTX"}
+	}
+	overQ := Run(context.Background(), Input{Cwd: dir, Queries: tooMany}, "")
+	if !overQ.IsError || !strings.Contains(overQ.Text, "at most 20") {
+		t.Fatalf("expected error for %d queries, got: %+v", len(tooMany), overQ)
 	}
 }

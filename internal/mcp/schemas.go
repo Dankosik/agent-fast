@@ -71,7 +71,7 @@ func (s *Server) ToolDefinitions() []ToolDefinition {
 func batchSearchDefinition() ToolDefinition {
 	return ToolDefinition{
 		Name:        "batch_search",
-		Description: "Run 1-20 text/regex/glob/fuzzy/read-only git queries concurrently (<=8.8KB inline).",
+		Description: "Run 1-20 text/regex/glob/read-only git queries concurrently (<=8.8KB inline).",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -83,22 +83,20 @@ func batchSearchDefinition() ToolDefinition {
 					"items": map[string]any{
 						"type": "object",
 						"properties": map[string]any{
-							"type":          map[string]any{"type": "string", "enum": []string{"text", "regex", "glob", "fuzzy", "git"}},
+							"type":          map[string]any{"type": "string", "enum": []string{"text", "regex", "glob", "git"}},
 							"pattern":       map[string]any{"type": "string"},
 							"path":          map[string]any{"type": "string"},
 							"glob":          map[string]any{"type": "string"},
 							"fileType":      map[string]any{"type": "string"},
 							"multiline":     map[string]any{"type": "boolean"},
 							"outputMode":    map[string]any{"type": "string", "enum": []string{"content", "files_with_matches", "count"}},
-							"sortBy":        map[string]any{"type": "string", "enum": []string{"path", "mtime"}},
 							"caseSensitive": map[string]any{"type": "boolean"},
-							"contextLines":  map[string]any{"type": "integer", "minimum": 0, "maximum": 10},
+							"contextLines":  map[string]any{"type": "integer", "minimum": 0},
 							"maxResults":    map[string]any{"type": "integer", "minimum": 1, "maximum": 200},
 						},
 						"required": []string{"type", "pattern"},
 					},
 				},
-				"maxChars": map[string]any{"type": "integer", "minimum": 500, "maximum": 8800},
 			},
 			"required": []string{"queries"},
 		},
@@ -108,7 +106,7 @@ func batchSearchDefinition() ToolDefinition {
 func applyEditsDefinition() ToolDefinition {
 	return ToolDefinition{
 		Name:        "apply_edits",
-		Description: "Atomic or bestEffort multi-file/multi-hunk edits + optional inline verify (<=8.8KB).",
+		Description: "Atomic or bestEffort (>=3 files) multi-file/multi-hunk edits + inline verify (<=8.8KB).",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -141,11 +139,9 @@ func applyEditsDefinition() ToolDefinition {
 						"required": []string{"path"},
 					},
 				},
-				"dryRun":           map[string]any{"type": "boolean"},
 				"bestEffort":       map[string]any{"type": "boolean"},
 				"verify":           map[string]any{"type": "string", "description": "Optional post-edit shell check."},
 				"verifyTimeoutSec": map[string]any{"type": "integer", "minimum": 1, "maximum": 120},
-				"maxVerifyChars":   map[string]any{"type": "integer", "minimum": 300, "maximum": 7500},
 			},
 			"required": []string{"edits"},
 		},

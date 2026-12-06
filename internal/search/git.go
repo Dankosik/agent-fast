@@ -95,8 +95,11 @@ func runReadOnlyGit(ctx context.Context, pattern, dir string) (string, error) {
 		"--no-optional-locks",
 		"-c", "core.quotePath=false",
 		"--no-pager",
-		sub,
 	}
+	if sub == "grep" {
+		fullArgs = append(fullArgs, "-c", "grep.fallbackToNoIndex=false")
+	}
+	fullArgs = append(fullArgs, sub)
 	switch sub {
 	case "diff", "show", "log":
 		fullArgs = append(fullArgs, "--no-ext-diff")
@@ -394,12 +397,12 @@ func validateRevListArgs(args []string) error {
 		}
 		if strings.HasPrefix(a, "--filter=") {
 			val := strings.TrimPrefix(a, "--filter=")
-			if strings.HasPrefix(val, "sparse:path=") || val == "sparse:path" {
+			if strings.Contains(val, "sparse:path=") || val == "sparse:path" {
 				return fmt.Errorf("git rev-list filter %q is forbidden in read-only mode", a)
 			}
 		} else if a == "--filter" && i+1 < len(args) {
 			val := args[i+1]
-			if strings.HasPrefix(val, "sparse:path=") || val == "sparse:path" {
+			if strings.Contains(val, "sparse:path=") || val == "sparse:path" {
 				return fmt.Errorf("git rev-list filter %q is forbidden in read-only mode", val)
 			}
 		}

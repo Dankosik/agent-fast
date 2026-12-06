@@ -135,6 +135,8 @@ func TestReadOnlyGitSecurity(t *testing.T) {
 		"rev-list --textconv HEAD",
 		"rev-list --filter=sparse:path=/etc/passwd HEAD",
 		"rev-list --filter sparse:path=/etc/passwd HEAD",
+		"rev-list --filter=combine:blob:none+sparse:path=foo HEAD",
+		"rev-list --filter combine:blob:none+sparse:path=foo HEAD",
 		// worktree: only 'list' with strict flags
 		"worktree",
 		"worktree add ../wt",
@@ -175,6 +177,19 @@ func TestReadOnlyGitSecurity(t *testing.T) {
 		if err == nil {
 			t.Errorf("expected git query %q to be rejected", pat)
 		}
+	}
+
+	// Ensure user global grep.fallbackToNoIndex=true cannot turn git grep into --no-index outside a git repo.
+	if err := os.WriteFile(filepath.Join(dir, "outside.txt"), []byte("SECRET_OUTSIDE_REPO\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dir, "gitconfig")
+	if err := os.WriteFile(cfgPath, []byte("[grep]\n\tfallbackToNoIndex = true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", cfgPath)
+	if out, err := runReadOnlyGit(context.Background(), "grep SECRET_OUTSIDE_REPO", dir); err == nil {
+		t.Errorf("expected git grep outside git repo to fail even with grep.fallbackToNoIndex=true, got: %q", out)
 	}
 }
 

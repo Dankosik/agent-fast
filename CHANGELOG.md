@@ -4,6 +4,24 @@ All notable changes to `agent-fast` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.6.0] - 2026-12-07
+
+### Added
+
+- **Read-only `git grep`, `git rev-list`, and `git branch --list` in `batch_search`**: expanded the strict read-only git allowlist with `grep` (injecting `-c grep.fallbackToNoIndex=false` and `--no-textconv`, treating exit code `1` with empty stderr as clean zero matches, and blocking `--no-index`, `-f`/`--file`, `-O`/`--open-files-in-pager`, `--ext-diff`, `--ext-grep`, `--textconv`, `-c`, and bundled short-flag escapes), `rev-list` (injecting `--no-ext-diff --no-textconv` and blocking `sparse:path=` including inside `combine:` filters), and `branch --list` / `-l` pattern queries (strict flag allowlist blocking mutations and non-list positional arguments).
+- **Process-group `verify` timeout cleanup (`Setpgid`)**: `apply_edits` now spawns inline `verify` commands in their own Unix process group (`Setpgid: true`, `WaitDelay: 2s`) and kills the full `-pid` process group on timeout/cancellation so background children (e.g. `sleep 30 & wait`) terminate promptly without leaking or hanging `Wait`, while accurately distinguishing `TIMEOUT` (`DeadlineExceeded`) from `FAIL` (`Canceled`).
+- **Adaptive closest-line hints & `bestEffort` nudge in `apply_edits`**: drifted hunk targets now return an adaptive multi-line context window around the best matching line (UTF-8 rune-safe 120 B line clipping, `≤ 1,400 B` cap always preserving `bestLine`), and atomic multi-file failures across `≥ 3` files suggest `bestEffort: true`.
+
+### Changed
+
+- **Pruned eager MCP schemas (`< 1,600 B` combined under `--schema-compat minimal`)**: removed Tier-1 bloat fields (`dryRun`, `maxVerifyChars`, `sortBy`, `maxChars`, `fuzzy`) from the eager tool schemas while preserving full server-side backwards compatibility, dropped the `maximum` schema cap on `contextLines` in favor of clean server-side clamping (`0..10`), and switched Antigravity's `install-plugin` `mcp_config.json` to `["mcp", "--schema-compat", "minimal"]` (`725 B` + `826 B` = `1,551 B` combined).
+- **Slimmer Antigravity snapshots & refreshed plugin rules**: `--agent agy` now omits `commits:` (skipping the `git log` spawn when `.codegraph/` is absent while retaining live `git status`/`dirty:`) and suppresses natively preloaded `AGENTS.md`/`GEMINI.md` from `docs:`; removed the redundant trailing `dotdirs:` summary line across snapshots to reclaim tree budget for code directories; updated `install-plugin` `rules/AGENTS.md` (`2,531 B`) to remove stale claims and align routing guidance with v0.6.0.
+- **Raised default `apply_edits` verify output cap**: increased `DefaultMaxVerify` from `4,000 B` to `6,500 B` (`MaxVerifyBytes = 7,500 B`), keeping full responses inside the `≤ 8.8 KB` inline cap via `FitSections`, with overflow-safe `clampVerifyTimeout`.
+
+### Fixed
+
+- **File paths in `batch_search` `type: "git"` `path`**: when a caller passes an existing file path (instead of a directory) in `q.Path` for a `git` query, `runReadOnlyGit` now resolves `filepath.Dir(dir)` cleanly instead of failing with `not a directory` (while still returning `path not found` for missing paths).
+
 ## [v0.5.0] - 2026-11-28
 
 ### Added
